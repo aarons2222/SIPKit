@@ -68,28 +68,111 @@ func malformedRTPIsRejected(_ data: Data) { #expect(throws: RTPError.self) { try
     #expect(await a.next() == Data([2])); #expect(await b.next() == Data([1]))
 }
 
-@Test(.timeLimit(.minutes(1))) func DTMFSequenceFinishesAfterAllEndPacketsAreSent() async throws {
-    let sender = try OpusRTPSession(), receiver = try UDPSocket()
-    defer { receiver.close() }
-    try await sender.start(remote: OpusSDP.parameters(in: OpusSDP.offer(address: "127.0.0.1", port: receiver.localPort)))
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (AudioCodec.pcmu, 8_000, "#12203#"), (.pcma, 8_000, "##2203#"),
+    (.opus, 48_000, "##2203#"), (.opus, 8_000, "#12203#")
+])
+func transferDigitsDuringMicrophoneAudio(codec: AudioCodec, eventClock: Int, digits: String) async throws {
+    let sender = try RTPAudioSession(), receiver = try UDPSocket()
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(10))
+        receiver.close()
+    }
+    defer { deadline.cancel(); receiver.close() }
+    var offer = try AudioSDP.offer(address: "127.0.0.1", port: receiver.localPort, codecs: [codec])
+    offer.media[0].attributes.removeAll { $0.hasPrefix("rtpmap:101 ") }
+    offer.media[0].attributes.append("rtpmap:101 telephone-event/\(eventClock)")
+    let remote = try AudioSDP.parameters(in: offer)
+    try await sender.start(remote: remote)
     try await receiver.connect(host: "127.0.0.1", port: sender.localPort)
+    let speech = [Float](repeating: 0.25, count: 960)
     let received = Task {
         var packets: [RTPPacket] = []
+        var endPackets = 0
         for await data in receiver.datagrams {
-            if let packet = try? RTPPacket(data: data) { packets.append(packet) }
-            if packets.count == 20 { return packets }
+            let packet = try RTPPacket(data: data)
+            packets.append(packet)
+            if packet.payloadType == 101 {
+                if packet.payload.count == 4, packet.payload[1] & 0x80 != 0 {
+                    endPackets += 1
+                    if endPackets.isMultiple(of: 3) { continue }
+                }
+                // Feed capture at the sender's packet cadence, including during end retransmissions.
+                try await sender.send(samples: speech)
+            } else if endPackets == digits.count * 3 {
+                break
+            }
         }
         return packets
     }
-    try await sender.sendDTMFSequence("#1")
-    let packets = await received.value
-    #expect(packets.count == 20)
-    #expect(Set(packets.map(\.timestamp)).count == 2)
-    for (digit, group) in zip([UInt8(11), 1], [Array(packets.prefix(10)), Array(packets.suffix(10))]) {
-        #expect(group.allSatisfy { $0.payload.first == digit })
-        #expect(group.filter { $0.payload.count == 4 && $0.payload[1] & 0x80 != 0 }.count == 3)
-        #expect(Set(group.map(\.timestamp)).count == 1)
-        #expect(group.first?.marker == true)
+    try await sender.send(samples: speech)
+    try await sender.sendDTMFSequence(digits)
+    try await sender.send(samples: speech)
+    let packets = try await received.value
+    await sender.stop()
+    let starts = packets.indices.filter { packets[$0].payloadType == 101 && packets[$0].marker }
+    let dialpad = Array("0123456789*#ABCD")
+    let decoded = try starts.map { index in
+        let code = Int(try #require(packets[index].payload.first))
+        try #require(dialpad.indices.contains(code))
+        return dialpad[code]
+    }
+    #expect(String(decoded) == digits)
+    #expect(packets.first?.payloadType == remote.payloadType)
+    #expect(packets.last?.payloadType == remote.payloadType)
+    #expect(packets.last?.marker == true)
+    #expect(Set(packets.map(\.ssrc)).count == 1)
+    #expect(zip(packets, packets.dropFirst()).allSatisfy { $1.sequenceNumber == $0.sequenceNumber &+ 1 })
+    for (offset, first) in starts.enumerated() {
+        let next = starts.dropFirst(offset + 1).first ?? packets.endIndex
+        let last = try #require(packets[first..<next].lastIndex { $0.payloadType == 101 })
+        let group = packets[first...last]
+        #expect(group.allSatisfy { $0.payloadType == 101 })
+        let events = group.filter { $0.payloadType == 101 }
+        #expect(events.allSatisfy { $0.timestamp == packets[first].timestamp && $0.payload.first == packets[first].payload.first })
+        let durations = try events.map { event in
+            try #require(event.payload.count == 4)
+            return Int(event.payload[2]) << 8 | Int(event.payload[3])
+        }
+        let expected = (1...10).map { $0 * 20 * eventClock / 1_000 }
+        #expect(durations == expected + [eventClock / 5, eventClock / 5])
+        #expect(events.map { $0.payload[1] & 0x80 != 0 } == Array(repeating: false, count: 9) + [true, true, true])
+        if next < packets.endIndex {
+            let interval = packets[next].timestamp &- packets[first].timestamp
+            #expect((UInt32(eventClock / 4)..<UInt32(eventClock)).contains(interval))
+        } else if remote.telephoneEventClock == remote.codec.clockRate, let resumed = packets.last {
+            #expect(resumed.timestamp &- packets[first].timestamp == remote.codec.clockRate * 240 / 1_000)
+        }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func cancellingADigitResumesVoiceAtTheNextMediaFrame() async throws {
+    let sender = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    let offer = try AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcmu])
+    let remote = try AudioSDP.parameters(in: offer)
+    try await sender.start(remote: remote)
+    try await peer.connect(host: "127.0.0.1", port: sender.localPort)
+    var incoming = peer.datagrams.makeAsyncIterator()
+    let speech = [Float](repeating: 0.25, count: 960)
+    try await sender.send(samples: speech)
+    let initial = try RTPPacket(data: #require(await incoming.next()))
+    let digit = Task { try await sender.sendDTMF("5", durationMilliseconds: 1_000) }
+    let first = try RTPPacket(data: #require(await incoming.next()))
+    #expect(first.payloadType == remote.telephoneEventPayloadType && first.marker)
+    #expect(first.timestamp == initial.timestamp &+ 160)
+    digit.cancel()
+    await #expect(throws: CancellationError.self) { try await digit.value }
+    try await sender.send(samples: speech)
+    var occupiedFrames: UInt32 = 1
+    while let data = await incoming.next() {
+        let packet = try RTPPacket(data: data)
+        if packet.payloadType == remote.payloadType {
+            #expect(packet.marker)
+            #expect(packet.timestamp == first.timestamp &+ occupiedFrames * 160)
+            break
+        }
+        occupiedFrames += 1
     }
     await sender.stop()
 }

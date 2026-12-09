@@ -29,13 +29,13 @@ public actor RTPAudioSession {
     private var decodedSamples: [Float] = []
     private var sequence = UInt16.random(in: .min ... .max)
     private var timestamp = UInt64(UInt32.random(in: .min ... .max))
-    private var nextEventStart: UInt64 = 0
+    private var nextEvent: (timestamp: UInt64, deadline: ContinuousClock.Instant)?
     private var ssrc = UInt32.random(in: 1 ... .max)
     package nonisolated let muteState: AudioMuteState
     private var held = false
     private var nextMarker = true
-    private var dtmfActive = false
-    private var dtmfSequenceActive = false
+    private var transmittingTelephoneEvent = false
+    private var sendingDigits = false
 
     public init(ipv6: Bool = true, configuration: OpusConfiguration = .init(),
                 muteState: AudioMuteState = AudioMuteState()) throws {
@@ -70,7 +70,7 @@ public actor RTPAudioSession {
         codec = newCodec
         if previous?.codec.clockRate != remote.codec.clockRate {
             ssrc = UInt32.random(in: 1 ... .max); sequence = UInt16.random(in: .min ... .max)
-            timestamp = UInt64(UInt32.random(in: .min ... .max)); nextEventStart = 0
+            timestamp = UInt64(UInt32.random(in: .min ... .max)); nextEvent = nil
             sentPackets = 0; sentOctets = 0
         }
         jitter = RTPJitterBuffer(clockRate: remote.codec.clockRate)
@@ -118,74 +118,83 @@ public actor RTPAudioSession {
         guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
         guard !held, remote.direction == .sendrecv || remote.direction == .recvonly else { return }
         guard samples.count == 960 else { throw OpusError.invalidFrameSize(samples.count) }
+        // Each telephone-event packet occupies one outgoing audio frame on this SSRC.
+        guard !transmittingTelephoneEvent else { return }
         let payload = try codec.encode(muteState.isMuted ? [Float](repeating: 0, count: 960) : samples)
         let packet = RTPPacket(payloadType: remote.payloadType, marker: nextMarker, sequenceNumber: sequence,
             timestamp: UInt32(truncatingIfNeeded: timestamp), ssrc: ssrc, payload: payload)
         sequence &+= 1; timestamp &+= UInt64(remote.codec.clockRate / 50); nextMarker = false
         try await transmit(packet, audioTimestamp: packet.timestamp)
     }
-    public func sendDTMF(_ digit: Character, durationMilliseconds: Int = 160) async throws {
-        guard !dtmfSequenceActive else { throw SIPKitError.invalidState("A DTMF sequence is in progress") }
+    /// Sends one RTP telephone event in place of outgoing microphone audio. The default tone lasts 200 ms.
+    public func sendDTMF(_ digit: Character, durationMilliseconds: Int = 200) async throws {
+        guard !sendingDigits else { throw SIPKitError.invalidState("A DTMF sequence is in progress") }
+        sendingDigits = true; defer { sendingDigits = false }
         try await performDTMF(digit, durationMilliseconds: durationMilliseconds)
     }
-    /// Sends keypad digits in order using the negotiated telephone-event payload.
+    /// Sends 200 ms keypad tones with at least 50 ms between the end of one tone and the start of the next.
+    /// Returns when the last end packet has been sent.
     public func sendDTMFSequence(_ text: String) async throws {
         let digits = text.filter { !$0.isWhitespace }
-        guard !dtmfSequenceActive, !dtmfActive, !digits.isEmpty, digits.count <= 256,
+        guard !sendingDigits, !digits.isEmpty, digits.count <= 256,
               digits.allSatisfy({ "0123456789*#ABCD".contains($0) }) else { throw SIPKitError.invalidState("Invalid or overlapping DTMF sequence") }
         guard let remote, remote.telephoneEventPayloadType != nil,
               digits.allSatisfy({ digit in
                   guard let event = try? TelephoneEvent(digit: digit, ended: false, duration: 0) else { return false }
                   return remote.telephoneEventCodes.contains(event.event)
               }) else { throw SIPKitError.invalidState("A DTMF digit is not supported by the peer") }
-        dtmfSequenceActive = true; defer { dtmfSequenceActive = false }
+        sendingDigits = true; defer { sendingDigits = false }
         let generation = mediaGeneration
         for digit in digits {
             guard generation == mediaGeneration else { throw CancellationError() }
-            try await performDTMF(digit, durationMilliseconds: 160)
-            try await Task.sleep(for: .milliseconds(50))
+            try await performDTMF(digit, durationMilliseconds: 200)
         }
     }
     private func performDTMF(_ digit: Character, durationMilliseconds: Int) async throws {
-        guard let remote, let payload = remote.telephoneEventPayloadType, !dtmfActive,
+        guard let remote, let payload = remote.telephoneEventPayloadType,
               (40...1000).contains(durationMilliseconds), canSendEvents else { throw SIPKitError.invalidState("DTMF is unavailable") }
         let requested = try TelephoneEvent(digit: digit, ended: false, duration: 0)
         guard remote.telephoneEventCodes.contains(requested.event) else {
             throw SIPKitError.invalidState("The DTMF digit is not supported by the peer")
         }
-        dtmfActive = true
-        defer { dtmfActive = false }
         let generation = mediaGeneration
-        // Telephone events share the RTP sequence space. Audio continues with its own timestamp clock.
-        let start = max(timestamp, nextEventStart)
-        nextEventStart = start + UInt64(durationMilliseconds + 50) * UInt64(remote.codec.clockRate) / 1_000
-        let eventTimestamp = UInt32(truncatingIfNeeded: (start * UInt64(remote.telephoneEventClock)) / UInt64(remote.codec.clockRate))
-        let steps = (durationMilliseconds + 19) / 20
-        let ticksPerStep = UInt64(remote.codec.clockRate / 50)
-        let end = start + UInt64(steps) * ticksPerStep
-        for index in 1...steps {
+        let clock = ContinuousClock()
+        if let nextEvent { try await clock.sleep(until: nextEvent.deadline) }
+        let frameMS = 20, pauseMS = 50, endRepeats = 2
+        let frames = (durationMilliseconds + frameMS - 1) / frameMS
+        let audioRate = UInt64(remote.codec.clockRate)
+        let ticksPerFrame = UInt64(frameMS) * audioRate / 1_000
+        let start = max(timestamp, nextEvent?.timestamp ?? 0)
+        let eventTimestamp = UInt32(truncatingIfNeeded: start * UInt64(remote.telephoneEventClock) / audioRate)
+        var nextPacketTime = clock.now
+        defer { transmittingTelephoneEvent = false }
+        for index in 0..<(frames + endRepeats) {
+            if index > 0 { try await clock.sleep(until: nextPacketTime) }
             try Task.checkCancellation()
             guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
-            let duration = UInt16(min(65_535, index * 20 * Int(remote.telephoneEventClock) / 1000))
-            let event = try TelephoneEvent(digit: digit, ended: index == steps, duration: duration)
-            let packet = RTPPacket(payloadType: payload, marker: index == 1, sequenceNumber: sequence,
+            let sentAt = clock.now
+            nextPacketTime = sentAt + .milliseconds(frameMS)
+            let offsetMS = index * frameMS
+            let reportedMS = min(offsetMS + frameMS, durationMilliseconds)
+            let duration = UInt16(reportedMS * Int(remote.telephoneEventClock) / 1_000)
+            let event = try TelephoneEvent(digit: digit, ended: index >= frames - 1, duration: duration)
+            let packet = RTPPacket(payloadType: payload, marker: index == 0, sequenceNumber: sequence,
                                    timestamp: eventTimestamp, ssrc: ssrc, payload: event.encoded)
-            sequence &+= 1
-            let position = start + UInt64(index - 1) * ticksPerStep
-            try await transmit(packet, audioTimestamp: UInt32(truncatingIfNeeded: position))
-            if index < steps { try await Task.sleep(for: .milliseconds(20)) }
-            else {
-                for _ in 0..<2 {
-                    try await Task.sleep(for: .milliseconds(20))
-                    guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
-                    var repeatPacket = packet; repeatPacket.marker = false; repeatPacket.sequenceNumber = sequence
-                    sequence &+= 1
-                    try await transmit(repeatPacket, audioTimestamp: UInt32(truncatingIfNeeded: end))
-                }
+            if index == 0 {
+                transmittingTelephoneEvent = true
+                nextMarker = true
             }
-        }
-        if mediaGeneration == generation {
-            timestamp = max(timestamp, end)
+            // Reserve a media frame for each transmission, including repeated end packets.
+            let position = start + UInt64(index) * ticksPerFrame
+            timestamp = position + ticksPerFrame
+            sequence &+= 1
+            if index < frames {
+                // Keep the interdigit pause on both clocks even with no capture or two separate keypad requests.
+                let nextStartMS = max(reportedMS + pauseMS, (index + 1 + endRepeats) * frameMS)
+                nextEvent = (start + UInt64(nextStartMS) * audioRate / 1_000,
+                             sentAt + .milliseconds(nextStartMS - offsetMS))
+            }
+            try await transmit(packet, audioTimestamp: UInt32(truncatingIfNeeded: position))
         }
     }
     private func transmit(_ packet: RTPPacket, audioTimestamp: UInt32) async throws {

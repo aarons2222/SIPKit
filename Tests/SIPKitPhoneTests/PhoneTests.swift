@@ -66,12 +66,18 @@ func phoneAPIHandlesMediaAndRetainsTheCallKitHandle(_ codec: AudioCodec) async t
     #expect(firstPacket.marker && firstPacket.payload.first == 1)
     let secondDigit = Task { try await phone.sendDTMF("2", callID: id) }
     try await firstDigit.value; try await secondDigit.value
-    var markers: [UInt8] = []
-    for _ in 1..<20 {
+    var starts: [RTPPacket] = []
+    var secondEndPackets = 0
+    while secondEndPackets < 3 {
         let packet = try RTPPacket(data: #require(await packets.next()))
-        if packet.marker, let digit = packet.payload.first { markers.append(digit) }
+        if packet.marker { starts.append(packet) }
+        if packet.payload.count == 4, packet.payload[0] == 2, packet.payload[1] & 0x80 != 0 {
+            secondEndPackets += 1
+        }
     }
-    #expect(markers == [2])
+    #expect(starts.compactMap { $0.payload.first } == [2])
+    let second = try #require(starts.first)
+    #expect(second.timestamp &- firstPacket.timestamp == codec.clockRate / 4)
     let hangingUp = Task { try await phone.hangUp(id) }
     let bye = try await transport.next(3); #expect(bye.method == "BYE")
     await transport.reply(to: bye); try await hangingUp.value
