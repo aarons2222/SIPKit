@@ -171,6 +171,7 @@ public enum AudioSDP {
             guard !allAttributes.contains(where: { $0.hasPrefix("ice-ufrag:") || $0.hasPrefix("candidate:") }) else {
                 throw SIPKitError.invalidSDP("ICE is not implemented")
             }
+            guard !allAttributes.contains("rtcp-mux-only") else { throw SIPKitError.invalidSDP("Separate RTP and RTCP ports are required") }
             if let maximum = item.values("maxptime").first.flatMap(Double.init), maximum < 20 {
                 throw SIPKitError.invalidSDP("This engine sends 20 ms audio packets")
             }

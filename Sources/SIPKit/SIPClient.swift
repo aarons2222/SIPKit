@@ -344,6 +344,12 @@ public actor SIPClient {
     private func publishMedia(_ remote: SessionDescription, accepted: AudioMediaParameters,
                               answeringLocally: Bool = false, id: UUID) {
         records[id]?.codec = accepted.codec
+        if answeringLocally || records[id]?.call.localHeld != true {
+            let peerDirection = remote.media[accepted.mediaIndex].direction
+                ?? remote.attributes.compactMap(MediaDirection.init(rawValue:)).last ?? .sendrecv
+            let peerAddress = remote.media[accepted.mediaIndex].connectionAddress ?? remote.address
+            records[id]?.call.remoteHeld = [.sendonly, .inactive].contains(peerDirection) || ["0.0.0.0", "::"].contains(peerAddress)
+        }
         let direction = answeringLocally ? accepted.direction.answerDirection : accepted.direction
         let media = AudioSDP.mediaDescription(remote, selecting: accepted, direction: direction)
         emit(.remoteMedia(callID: id, description: media))
@@ -410,7 +416,8 @@ public actor SIPClient {
             registrationCSeq &+= 1
             var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID, cseq: registrationCSeq,
                 from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
-            request["Expires"] = String(desired); request["Contact"] = try contact() + ";expires=\(desired)"
+            let localContact = try contact()
+            request["Expires"] = String(desired); request["Contact"] = localContact + ";expires=\(desired)"
             for (name, value) in authorization { request[name] = value }
             let response = try await transact(request)
             lastRegistrationStatus = response.status ?? 0
@@ -425,7 +432,7 @@ public actor SIPClient {
             if desired > 0, response.status == 423, let minimum = response["Min-Expires"].flatMap(Int.init), minimum > desired, minimum <= 86_400 { desired = minimum; continue }
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
             if desired == 0 { return 0 }
-            let binding = try Self.addressURI(request["Contact"]!)
+            let binding = try Self.addressURI(localContact)
             let ownContact = response.values(for: "Contact").flatMap(Self.headerList).first { value in
                 guard let uri = try? Self.addressURI(value) else { return false }
                 return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
@@ -646,6 +653,13 @@ public actor SIPClient {
                 && Self.parameter("tag", in: message["From"]!) == Self.parameter("tag", in: value.remoteHeader)
         }?.key
         do {
+            if method != "ACK", method != "CANCEL" {
+                let required = message.values(for: "Require").flatMap(Self.headerList).filter { !$0.isEmpty }
+                if !required.isEmpty {
+                    try await respond(to: message, code: 420, reason: "Bad Extension", unsupported: required)
+                    return
+                }
+            }
             switch method {
             case "OPTIONS": try await respond(to: message, code: 200, reason: "OK")
             case "INVITE":
@@ -715,11 +729,14 @@ public actor SIPClient {
         let localParameters = try AudioSDP.parameters(in: local)
         var answer = try AudioSDP.answer(to: remote, address: localParameters.address, port: localParameters.port,
                                        sessionID: local.sessionID, version: local.version &+ 1, codecs: account.codecs)
-        if record.call.localHeld { answer = answer.withDirection(.inactive) }
+        if record.call.localHeld {
+            // A remote stream that can receive may still receive our hold media.
+            let direction: MediaDirection = [.sendrecv, .recvonly].contains(remoteParameters.direction) ? .sendonly : .inactive
+            answer = answer.withDirection(direction)
+        }
         let accepted = try AudioSDP.validateAnswer(answer, to: remote, codecs: account.codecs)
         record.remoteCSeq = message.cseq!.number; record.awaitingACK = message.cseq!.number
         record.remoteSDP = remote; record.localSDP = answer; record.offerPending = true
-        record.call.remoteHeld = remoteParameters.direction == .sendonly || remoteParameters.direction == .inactive
         if let contact = message["Contact"] { record.target = try Self.addressURI(contact) }
         records[id] = record
         let response: SIPMessage
@@ -729,14 +746,15 @@ public actor SIPClient {
         records[id]?.answerResponse = response
         if current.awaitingACK != nil { scheduleAnswerRetransmission(id) }
         publishMedia(remote, accepted: accepted, answeringLocally: true, id: id)
-        emit(.callChanged(current.call))
+        if let call = records[id]?.call { emit(.callChanged(call)) }
     }
     @discardableResult
     private func respond(to request: SIPMessage, code: Int, reason: String, to: String? = nil,
-                         description: SessionDescription? = nil) async throws -> SIPMessage {
+                         description: SessionDescription? = nil, unsupported: [String] = []) async throws -> SIPMessage {
         var response = SIPMessage(.response(status: code, reason: reason))
         response.headers = request.headers.filter { ["via", "from", "to", "call-id", "cseq", "record-route"].contains(SIPHeader.canonical($0.name)) }
         if let to { response["To"] = to }
+        if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
         response["User-Agent"] = account.userAgent; response["Allow"] = "INVITE, ACK, CANCEL, BYE, OPTIONS"
         if code >= 200, request.method == "INVITE", code < 300 { response["Contact"] = try contact() }
         if let description { response.body = try description.encoded(); response["Content-Type"] = "application/sdp" }

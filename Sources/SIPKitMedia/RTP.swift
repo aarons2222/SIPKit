@@ -64,6 +64,8 @@ public struct RTPJitterBuffer: Sendable {
     private var expected: UInt32?
     private var source: UInt32?
     private var started = false
+    private var losses = 0
+    private var discontinuity: (packet: RTPPacket, samples: Int)?
     public private(set) var lastFrameSamples = 960
     public init(prefetchPackets: Int = 3, capacity: Int = 64, clockRate: UInt32 = 48_000) {
         self.clockRate = clockRate == 8_000 ? 8_000 : 48_000
@@ -79,11 +81,23 @@ public struct RTPJitterBuffer: Sendable {
         if expected == nil { expected = packet.timestamp }
         guard let expected else { return }
         let distance = Int32(bitPattern: packet.timestamp &- expected)
-        if distance < 0 {
-            if !started, distance >= -Int32(prefetchPackets * Int(clockRate / 50)) { self.expected = packet.timestamp }
-            else { return }
+        let frame = Int(clockRate / 50)
+        if distance < -Int32(prefetchPackets * frame) || distance >= Int32(capacity * frame) {
+            // A sender can skip timestamps during silence. Confirm a new timeline with two
+            // consecutive packets so a single delayed packet cannot reset playout.
+            if let prior = discontinuity, prior.packet.sequenceNumber &+ 1 == packet.sequenceNumber,
+               prior.packet.timestamp &+ UInt32(prior.samples) == packet.timestamp {
+                reset(); source = packet.ssrc; self.expected = prior.packet.timestamp
+                packets[prior.packet.timestamp] = prior
+            } else {
+                discontinuity = (packet, frameSamples); return
+            }
+        } else if distance < 0 {
+            guard !started else { return }
+            self.expected = packet.timestamp
         }
-        guard Int(distance) < capacity * Int(clockRate / 50), packets.count < capacity || packets[packet.timestamp] != nil else { return }
+        discontinuity = nil
+        guard packets.count < capacity || packets[packet.timestamp] != nil else { return }
         packets[packet.timestamp] = (packet, frameSamples)
     }
     public mutating func pop() -> Playout {
@@ -93,13 +107,25 @@ public struct RTPJitterBuffer: Sendable {
             started = true
         }
         if let item = packets.removeValue(forKey: expected) {
-            lastFrameSamples = item.samples; self.expected = expected &+ UInt32(item.samples); return .packet(item.packet)
+            losses = 0; lastFrameSamples = item.samples; self.expected = expected &+ UInt32(item.samples); return .packet(item.packet)
         }
-        self.expected = expected &+ UInt32(lastFrameSamples)
+        losses += 1
+        if losses >= prefetchPackets && packets.isEmpty {
+            reset()
+        } else {
+            let next = expected &+ UInt32(lastFrameSamples)
+            // A changed packet duration can put the next received frame inside this gap.
+            let closest = packets.keys.min { ($0 &- expected) < ($1 &- expected) }
+            self.expected = closest.flatMap { ($0 &- expected) < UInt32(lastFrameSamples) ? $0 : nil } ?? next
+        }
         return .lost
     }
     public var nextPacket: RTPPacket? { expected.flatMap { packets[$0]?.packet } }
-    public mutating func reset() { packets.removeAll(keepingCapacity: true); expected = nil; source = nil; started = false; lastFrameSamples = Int(clockRate / 50) }
+    public mutating func reset() {
+        packets.removeAll(keepingCapacity: true)
+        expected = nil; source = nil; discontinuity = nil; started = false; losses = 0
+        lastFrameSamples = Int(clockRate / 50)
+    }
 }
 
 public struct TelephoneEvent: Equatable, Sendable {
