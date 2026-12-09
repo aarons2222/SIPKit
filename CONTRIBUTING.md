@@ -1,13 +1,34 @@
-# Contributing
+# Contributing to SIPKit
 
-SIPKit is a Swift SIP/media implementation with a small official Opus dependency. Keep application UI, contact directories, API logins, APNs server logic and product-specific feature codes out of the reusable engine.
+Describe what triggered the issue, how the change fixes it and which checks you ran. Add a focused regression test for changes to signalling, codecs or audio callbacks. Keep credentials, SIP authorization headers and private call captures out of issues and pull requests. Use the [security policy](SECURITY.md) for private reports.
 
-Before submitting a change, run swift test, the offline codec self-test and unsigned iOS/Simulator builds from Docs/Testing.md. Add a regression test for protocol/concurrency defects and actual codec/packet tests for media changes. A test that only repeats an implementation formula is not an independent interoperability check.
+## Build and test
 
-Preserve actor ownership and bounds. Foreign audio callbacks must be created outside actor-isolated contexts. No synchronous actor waits on main, unbounded packet queues, certificate bypasses, borrowed C packet data across tasks or optimistic hold success before negotiation.
+Run these commands at the package root with Xcode selected.
 
-For a codec change, cover payload mapping, clock rate, packet duration, resampling, loss, DTMF, RTCP and a real socket round trip. For signalling, cover duplicate/late messages, cancellation, timeouts, authentication and reentrancy at awaited writes. Update the relevant guide when behavior changes.
+```sh
+swift test
+swift run sipkit-probe self-test
+xcodebuild -scheme SIPKitPhone -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -scheme SIPKitPhone -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
 
-Use non-production accounts. Do not commit SIP passwords, Authorization headers, test-account.local.json, certificates/private keys, push tokens or private captures. Keep Opus license/provenance with rebuilt artifacts. Contributions are submitted under the repository's MIT license; third-party components retain their own terms.
+The offline tests exercise SIP transactions, codec negotiation, audio callbacks and RTP on loopback. Open the package in Xcode and choose **Product → Build Documentation** to preview the SIPKitPhone guide.
 
-Describe the trigger, resulting behavior, validation and remaining limits in a pull request. Avoid claiming live PBX/device coverage from a controlled transport or Simulator test. Report vulnerabilities using SECURITY.md rather than attaching secrets or exploitation details to a public issue.
+## Test with a PBX and iPhone
+
+Copy the [example configuration](Examples/pbx.example.json) to a private local file. Use a designated test account and destination. The probe’s call command places a real call and sends a quiet 440 Hz tone. The optional duration is 1–60 seconds.
+
+```sh
+export SIPKIT_CONFIG='/absolute/path/test-account.local.json'
+swift run sipkit-probe register
+swift run sipkit-probe call 'sip:test-destination@pbx.example.com' 10
+```
+
+Use `"codec": "pcma"` for a single codec or `"codecs": ["opus", "pcma", "pcmu"]` for an ordered list. The example shows the account fields. Alternatively, set `SIPKIT_USER`, `SIPKIT_PASSWORD` and `SIPKIT_DOMAIN`. Optional variables are `SIPKIT_HOST`, `SIPKIT_PORT`, `SIPKIT_MEDIA_ADDRESS` and `SIPKIT_CODEC`.
+
+On a physical iPhone, place and answer calls with each enabled codec. Check two-way audio, mute, hold, keypad tones, Bluetooth routes and switching between two calls. Exercise locked-device incoming calls, answering elsewhere, Wi-Fi to cellular handover, and registration after a long idle interval and sign-out. Record the device, OS, package revision, PBX and results.
+
+## Rebuild the bundled codec
+
+Normal builds use the included XCFramework. To rebuild it, run `bash Scripts/build-opus.sh` on a Mac with Xcode. The script verifies the source archive checksum and builds the device, Simulator and macOS slices. Preserve the [upstream license](ThirdParty/Opus-LICENSE.txt) and [source checksum](ThirdParty/Opus-VERSION.txt) when updating it.

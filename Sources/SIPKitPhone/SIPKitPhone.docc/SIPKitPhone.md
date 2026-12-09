@@ -1,25 +1,76 @@
 # ``SIPKitPhone``
 
-Build a SIP calling endpoint with automatic SDP and RTP media ownership.
+Make and receive SIP calls with one phone endpoint per account.
 
 ## Overview
 
-Create a persistent ``SIPPhone`` on the main actor, select Opus, PCMU or PCMA, register, and observe its event stream. Keep the application's existing CallKit provider and PushKit reporting policy. Forward audio activation and deactivation; creating a call does not grant microphone ownership.
+Create and retain a ``SIPPhone`` on the main actor. Use its convenience initializer for a single codec, or set an ordered preference on ``SIPPhoneAccount`` before creating the endpoint. The first compatible choice is preferred when answering an offer.
 
 ```swift
-let phone = try SIPPhone(username: "1001", password: secret,
-                         domain: "pbx.example.com", codec: .opus)
-try await phone.register()
-let id = try await phone.call("sip:1002@pbx.example.com")
+import SIPKitPhone
+
+@MainActor
+func makePhone(password: String) throws -> SIPPhone {
+    var account = try SIPPhoneAccount(username: "1001", password: password, domain: "pbx.example.com")
+    account.codecs = [.opus, .pcma, .pcmu]
+    return SIPPhone(account: account)
+}
 ```
 
-Use an explicit CallKit UUID with call(_:id:) when starting a system call. Incoming calls arrive on events. Answer with answer(_:), observe active confirmation, and end with hangUp(_:). Await hold and DTMF operations before continuing a dependent action.
+Use a single task to observe the endpoint. Start it before registration, retain the task in your coordinator and cancel it when the endpoint is discarded.
 
-The repository’s guides cover installation, CallKit callbacks, codec settings, network requirements and device testing. Signalling uses TLS and audio uses plain RTP.
+```swift
+@MainActor
+func observe(_ phone: SIPPhone) -> Task<Void, Never> {
+    Task {
+        for await event in phone.events {
+            switch event {
+            case .registration(let state): print(state)
+            case .callChanged(let call): print(call.id, call.phase)
+            case .remoteMedia: break // SIPPhone starts the negotiated media.
+            case .disconnected(let reason): print(reason)
+            }
+        }
+    }
+}
+```
+
+### iOS audio and system calls
+
+Request microphone permission and call `prepareAudio()` before starting or answering. Forward both callbacks from your existing `CXProviderDelegate`. This example assumes the delegate has a main-actor-owned `phone` property. Integrate the methods into that delegate and keep its existing call handling.
+
+```swift
+nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+    Task { @MainActor in
+        do { try self.phone.audioDidActivate() }
+        catch { self.phone.onAudioError?(error) }
+    }
+}
+
+nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+    Task { @MainActor in self.phone.audioDidDeactivate() }
+}
+```
+
+For a push-first incoming call, promptly report the push to CallKit and keep its UUID. Map the matching SIP dialog to that UUID once the INVITE arrives. On Answer, call `answer(_:)` with the SIP call ID. Incoming calls move from `.connecting` to `.active` when the peer acknowledges the answer. Keep one consumer for the event stream and distribute updates to your views from that consumer.
+
+### Call controls and shutdown
+
+Use `setMuted(_:callID:)`, `setHeld(_:callID:)` and `sendDTMF(_:callID:)` for the corresponding CallKit actions. Await the whole digit sequence when using PBX transfer codes. With two calls, `focusCall(_:)` holds the previous call and resumes the chosen one. On sign-out, hang up live calls, await `unregister()`, then await `disconnect()`.
+
+### Custom integration
+
+Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMedia provides `RTPAudioSession` and the codecs. SIPKitAudio provides microphone capture and playback. SIPKitCallKit connects system audio activation to the selected media session. For manual media, advertise the session’s local RTP port, consume the client’s negotiated remote-media event and pass its audio parameters to the session. PCM frames are 960 mono Float samples at 48 kHz. G.711 uses an 8 kHz RTP clock and Opus uses 48 kHz.
+
+### PBX compatibility and recovery
+
+The client uses system-trusted TLS and Digest registration. RTP/AVP audio uses separate UDP ports for RTP and RTCP. Deployments requiring SRTP, ICE, TURN, SIP session timers, PRACK or SIP REFER need additional support. Use a reachable media address or a PBX media relay across NAT.
+
+After a network change, wait for a usable route before calling `recoverConnection()`. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
 
 ## Topics
 
-### Endpoint
+### Phone endpoint
 
 - ``SIPPhone``
 

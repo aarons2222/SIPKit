@@ -1,8 +1,8 @@
 # Security policy
 
-SIPKit is pre-release. No released version currently has a declared long-term security-support period. Use an actively maintained source revision and follow the production qualification gates before deployment.
+SIPKit is pre-release. No released version currently has a declared long-term security-support period. Use an actively maintained revision and check compatibility with your deployment. See [testing with a PBX and iPhone](CONTRIBUTING.md#test-with-a-pbx-and-iphone).
 
-For a suspected vulnerability, use the repository's private GitHub vulnerability reporting / security-advisory flow when enabled. If unavailable, open an issue asking for a private contact without including reproduction details or secrets. Do not publish credentials, SIP Authorization values, push tokens or personal call captures. Private reporting must be enabled by the repository owner after publication.
+For a suspected vulnerability, use the repository's private GitHub vulnerability reporting / security-advisory flow when enabled. If unavailable, open an issue asking for a private contact without including reproduction details or secrets. Do not publish credentials, SIP Authorization values, push tokens or personal call captures.
 
 Useful reports identify the affected commit, component, impact, trust boundary, sanitized input, reproduction environment and a minimal test. Do not test against a third-party PBX or live account without authorization.
 

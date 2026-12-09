@@ -1,18 +1,18 @@
 # SIPKit
 
-Add voice calls to your iOS app with Swift. SIPKit handles SIP registration, incoming and outgoing calls, hold, mute and keypad tones. It supports wideband Opus and both G.711 codecs, PCMU and PCMA.
+Bring voice calling to your iOS app with Swift. SIPKit registers your SIP account, places and answers calls, and handles the audio. It supports Opus for wideband voice and G.711 PCMU and PCMA for PBX compatibility.
 
-## Add SIPKit to your app
+## Install in Xcode
 
-1. In Xcode, choose **File → Add Package Dependencies**.
+1. Choose **File → Add Package Dependencies**.
 2. Enter `https://github.com/aarons2222/SIPKit.git`, choose **Branch** and enter `main`.
-3. Select **SIPKitPhone** and add it to your app target.
+3. Add **SIPKitPhone** to your app target.
 
-Use Swift 6 with iOS 18 or later. The package also supports macOS 14 or later on Apple silicon. If you already added a local copy in Xcode, remove that package reference before adding the GitHub URL.
+You’ll need Swift 6 and iOS 18 or later. SIPKit also runs on Apple silicon Macs with macOS 14 or later. If Xcode says your app already depends on a local copy, remove that package reference before adding the GitHub URL.
 
-## Make your first call
+## Register and make a call
 
-Create one phone for the signed-in account and keep it in your call coordinator. Pass the SIP password from your app’s secure storage.
+Keep one `SIPPhone` in your call coordinator for the signed-in account. Supply the SIP password from your app’s secure storage.
 
 ```swift
 import SIPKitPhone
@@ -25,17 +25,26 @@ func registerPhone(password: String) async throws -> SIPPhone {
 }
 ```
 
-Once registered, call `try await phone.call("sip:1002@pbx.example.com", id: callKitUUID)` from your CallKit start action. Follow call progress through `phone.events`. On iOS, request microphone access and forward your provider’s audio activation and deactivation callbacks. The [getting started guide](Docs/Getting-started.md) and [CallKit integration guide](Docs/iOS-integration.md) walk through both sides of a call.
+On iOS, add `NSMicrophoneUsageDescription` to your Info.plist and request microphone permission. Use your existing CallKit provider and run the phone’s audio methods on the main actor.
+
+| When | What to do |
+| --- | --- |
+| The user starts a call | Call `try phone.prepareAudio()`, then `try await phone.call("sip:1002@pbx.example.com", id: action.callUUID)`. |
+| An incoming call arrives | Listen to `phone.events` for `.callChanged(let call)` where `call.phase == .incoming`. Associate `call.id` with the CallKit UUID. |
+| The user answers | Prepare audio and call `try await phone.answer(call.id)`. The `.active` phase confirms the connection. |
+| CallKit activates or deactivates audio | Forward `provider(_:didActivate:)` to `try phone.audioDidActivate()` and `provider(_:didDeactivate:)` to `phone.audioDidDeactivate()`. |
+| The call ends | Use `try await phone.hangUp(call.id)` for a local hang-up. Observe terminal events for calls ended by the peer. |
 
 ## Choose a codec
 
-The default preference is Opus, then PCMU, then PCMA. To require one codec, pass `codec: .opus`, `.pcmu` or `.pcma` when creating the phone. Your app can read this choice from a setting at runtime. Changing it takes effect when you create a new phone after ending calls and signing out. See [codec settings and fallback](Docs/API.md#codec-configuration).
+SIPKit prefers Opus and offers PCMU and PCMA as fallbacks. Pass `codec: .opus`, `.pcmu` or `.pcma` to the initializer to require a particular codec. You can read that choice from an app setting at runtime. Apply a new preference by creating a new phone after existing calls end and the old account unregisters. Query `await phone.negotiatedCodec(for: callID)` to see what a call actually uses.
 
-## Learn more
+## Using SIPKit with your PBX
 
-- [API guide](Docs/API.md) for call controls and lower-level signalling and media.
-- [Network requirements](Docs/Networking.md) for SIP over TLS, plain RTP audio and PBX compatibility.
-- [Build and test](Docs/Testing.md) for local checks, the PBX probe and device testing.
-- [Contributing](CONTRIBUTING.md) and [reporting a security issue](SECURITY.md).
+Signalling uses SIP over TLS, normally on port 5061. Audio uses unencrypted RTP with separate RTCP. Check that your PBX accepts this media profile and can reach the address advertised by the phone.
 
-SIPKit uses the [MIT license](LICENSE). Opus comes from the official libopus distribution and ships in an Apple XCFramework. Its [license](ThirdParty/Opus-LICENSE.txt) and [source information](ThirdParty/Opus-VERSION.txt) are included.
+SIPKit is a production candidate. To qualify it for your deployment, check two-way audio, incoming calls on a locked iPhone and network handover with your own PBX. The [test guide](CONTRIBUTING.md#test-with-a-pbx-and-iphone) covers those checks.
+
+See the [SIPKitPhone guide](Sources/SIPKitPhone/SIPKitPhone.docc/SIPKitPhone.md) for event handling, CallKit callbacks and the lower-level APIs. For contributors, see [building and testing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
+
+SIPKit is available under the [MIT license](LICENSE). The bundled codec has its own [license](ThirdParty/Opus-LICENSE.txt) and [source information](ThirdParty/Opus-VERSION.txt).

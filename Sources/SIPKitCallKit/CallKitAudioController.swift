@@ -15,7 +15,7 @@ public final class CallKitAudioController {
     public func prepare() throws { try audio.prepare() }
     public func didActivate(_ session: AVAudioSession) throws {
         isActive = true
-        if let focusedSession { try audio.start(session: focusedSession) }
+        if let focusedSession, !audio.running { try audio.start(session: focusedSession) }
     }
     public func didDeactivate(_ session: AVAudioSession) {
         isActive = false; audio.stop()

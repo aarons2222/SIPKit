@@ -29,6 +29,7 @@ public actor RTPAudioSession {
     private var decodedSamples: [Float] = []
     private var sequence = UInt16.random(in: .min ... .max)
     private var timestamp = UInt64(UInt32.random(in: .min ... .max))
+    private var nextEventStart: UInt64 = 0
     private var ssrc = UInt32.random(in: 1 ... .max)
     private var muted = false
     private var held = false
@@ -37,6 +38,10 @@ public actor RTPAudioSession {
     private var dtmfSequenceActive = false
 
     public init(ipv6: Bool = true, configuration: OpusConfiguration = .init()) throws {
+        try self.init(ipv6: ipv6, configuration: configuration, initiallyMuted: false)
+    }
+    package init(ipv6: Bool, configuration: OpusConfiguration = .init(), initiallyMuted: Bool) throws {
+        muted = initiallyMuted
         let sockets = try Self.makeSockets(ipv6: ipv6)
         socket = sockets.0; controlSocket = sockets.1; localPort = sockets.0.localPort
         opusConfiguration = configuration
@@ -45,19 +50,27 @@ public actor RTPAudioSession {
     }
     public func start(remote: AudioMediaParameters) async throws {
         guard !stopped, !starting else { throw SIPKitError.invalidState("Media is stopped or negotiation is already in progress") }
-        starting = true; mediaGeneration = UUID(); defer { starting = false }
-        try await socket.connect(host: remote.address, port: remote.port)
-        guard !stopped else { throw CancellationError() }
-        try await controlSocket.connect(host: remote.address, port: remote.rtcpPort)
-        guard !stopped else { throw CancellationError() }
+        guard self.remote != remote else { return }
         var configuration = opusConfiguration
         configuration.bitrate = min(configuration.bitrate, Int32(remote.maximumAverageBitrate ?? Int(configuration.bitrate)))
-        configuration.inBandFEC = remote.inBandFEC
+        configuration.inBandFEC = configuration.inBandFEC && remote.inBandFEC
+        let newCodec = try RTPVoiceCodec(codec: remote.codec, configuration: configuration)
+        let previous = self.remote
+        starting = true; mediaGeneration = UUID(); defer { starting = false }
+        // Disable both send paths until the RTP and RTCP destinations are committed together.
+        self.remote = nil
+        if !["0.0.0.0", "::"].contains(remote.address) {
+            try await socket.connect(host: remote.address, port: remote.port)
+            guard !stopped else { throw CancellationError() }
+            try await controlSocket.connect(host: remote.rtcpAddress, port: remote.rtcpPort)
+            guard !stopped else { throw CancellationError() }
+        }
         codecConfiguration = configuration
-        codec = try RTPVoiceCodec(codec: remote.codec, configuration: configuration)
-        if let previous = self.remote, previous.codec.clockRate != remote.codec.clockRate {
+        codec = newCodec
+        if previous?.codec.clockRate != remote.codec.clockRate {
             ssrc = UInt32.random(in: 1 ... .max); sequence = UInt16.random(in: .min ... .max)
-            timestamp = UInt64(UInt32.random(in: .min ... .max)); sentPackets = 0; sentOctets = 0
+            timestamp = UInt64(UInt32.random(in: .min ... .max)); nextEventStart = 0
+            sentPackets = 0; sentOctets = 0
         }
         jitter = RTPJitterBuffer(clockRate: remote.codec.clockRate)
         self.remote = remote; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true); nextMarker = true
@@ -100,8 +113,8 @@ public actor RTPAudioSession {
     public func setMuted(_ value: Bool) { muted = value }
     public func setHeld(_ value: Bool) { held = value; nextMarker = true; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
     public func send(samples: [Float]) async throws {
-        guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
         guard !starting else { return }
+        guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
         guard !held, remote.direction == .sendrecv || remote.direction == .recvonly else { return }
         guard samples.count == 960 else { throw OpusError.invalidFrameSize(samples.count) }
         let payload = try codec.encode(muted ? [Float](repeating: 0, count: 960) : samples)
@@ -116,29 +129,33 @@ public actor RTPAudioSession {
         guard !dtmfSequenceActive else { throw SIPKitError.invalidState("A DTMF sequence is in progress") }
         try await performDTMF(digit, durationMilliseconds: durationMilliseconds)
     }
-    /// The VIP VoIP PBX uses feature codes (#1, #2, *1), not SIP REFER.
+    /// Sends keypad digits in order using the negotiated telephone-event payload.
     public func sendDTMFSequence(_ text: String) async throws {
         let digits = text.filter { !$0.isWhitespace }
         guard !dtmfSequenceActive, !dtmfActive, !digits.isEmpty, digits.count <= 256,
               digits.allSatisfy({ "0123456789*#ABCD".contains($0) }) else { throw SIPKitError.invalidState("Invalid or overlapping DTMF sequence") }
         dtmfSequenceActive = true; defer { dtmfSequenceActive = false }
+        let generation = mediaGeneration
         for digit in digits {
+            guard generation == mediaGeneration else { throw CancellationError() }
             try await performDTMF(digit, durationMilliseconds: 160)
             try await Task.sleep(for: .milliseconds(50))
         }
     }
     private func performDTMF(_ digit: Character, durationMilliseconds: Int) async throws {
         guard let remote, let payload = remote.telephoneEventPayloadType, !dtmfActive,
-              (40...1000).contains(durationMilliseconds), !held else { throw SIPKitError.invalidState("DTMF is unavailable") }
+              (40...1000).contains(durationMilliseconds), canSendEvents else { throw SIPKitError.invalidState("DTMF is unavailable") }
         dtmfActive = true
         defer { dtmfActive = false }
         let generation = mediaGeneration
         // Telephone events share the RTP sequence space. Audio continues with its own timestamp clock.
-        let eventTimestamp = UInt32(truncatingIfNeeded: (timestamp * UInt64(remote.telephoneEventClock)) / UInt64(remote.codec.clockRate))
+        let start = max(timestamp, nextEventStart)
+        nextEventStart = start + UInt64(durationMilliseconds + 50) * UInt64(remote.codec.clockRate) / 1_000
+        let eventTimestamp = UInt32(truncatingIfNeeded: (start * UInt64(remote.telephoneEventClock)) / UInt64(remote.codec.clockRate))
         let steps = (durationMilliseconds + 19) / 20
         for index in 1...steps {
             try Task.checkCancellation()
-            guard !stopped, mediaGeneration == generation else { throw CancellationError() }
+            guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
             let duration = UInt16(min(65_535, index * 20 * Int(remote.telephoneEventClock) / 1000))
             let event = try TelephoneEvent(digit: digit, ended: index == steps, duration: duration)
             let packet = RTPPacket(payloadType: payload, marker: index == 1, sequenceNumber: sequence,
@@ -148,12 +165,18 @@ public actor RTPAudioSession {
             else {
                 for _ in 0..<2 {
                     try await Task.sleep(for: .milliseconds(20))
-                    guard !stopped, mediaGeneration == generation else { throw CancellationError() }
+                    guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
                     var repeatPacket = packet; repeatPacket.marker = false; repeatPacket.sequenceNumber = sequence
                     sequence &+= 1; try await socket.send(repeatPacket.encoded())
                 }
             }
         }
+        if mediaGeneration == generation {
+            timestamp = max(timestamp, start + UInt64(steps * 20) * UInt64(remote.codec.clockRate) / 1_000)
+        }
+    }
+    private var canSendEvents: Bool {
+        !stopped && !starting && !held && (remote?.direction == .sendrecv || remote?.direction == .recvonly)
     }
     public func stop() async {
         guard !stopped else { return }
@@ -208,14 +231,14 @@ public actor RTPAudioSession {
         }
     }
     private func sendControl(bye: Bool = false) async {
-        guard remote != nil else { return }
+        guard !starting, let remote, !["0.0.0.0", "::"].contains(remote.address) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let applicable = lastSR.flatMap { statistics.ssrc == $0.ssrc ? $0 : nil }
         let delay = applicable.map { UInt32(clamping: Int64(max(0, now - $0.arrivedAt) * 65_536)) } ?? 0
         let reports = statistics.report(lastSR: applicable?.middle ?? 0, delay: delay).map { [$0] } ?? []
         let report: RTCPPacket
         if sentPackets > 0 {
-            let projected = lastSentTimestamp &+ UInt32(truncatingIfNeeded: UInt64(max(0, now - lastSentAt) * Double(remote?.codec.clockRate ?? 48_000)))
+            let projected = lastSentTimestamp &+ UInt32(truncatingIfNeeded: UInt64(max(0, now - lastSentAt) * Double(remote.codec.clockRate)))
             report = .senderReport(ssrc: ssrc, ntp: RTCPPacket.ntpTimestamp(Date()), rtpTimestamp: projected,
                                    packetCount: sentPackets, octetCount: sentOctets, reports: reports)
         } else { report = .receiverReport(ssrc: ssrc, reports: reports) }

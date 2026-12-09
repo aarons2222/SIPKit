@@ -23,6 +23,9 @@ public final class SIPPhone {
     private var observer: Task<Void, Never>?
     private var media: [UUID: RTPAudioSession] = [:]
     private var ready: Set<UUID> = []
+    private var mutedCalls: Set<UUID> = []
+    private var recovery: Task<Void, Error>?
+    private var recoveryID = UUID()
     private var answers: [UUID: Task<Void, Error>] = [:]
     private var audioActive = false
     private var focusChanging = false
@@ -86,8 +89,8 @@ public final class SIPPhone {
         guard let call = await client.calls.first(where: { $0.id == id }), !call.outgoing else {
             throw SIPKitError.invalidState("No incoming call for this handle")
         }
-        if [.connecting, .active].contains(call.phase) { return }
         if let answer = answers[id] { try await answer.value; return }
+        if [.connecting, .active].contains(call.phase) { return }
         let operation = Task { try await self.performAnswer(id) }
         answers[id] = operation; defer { answers[id] = nil }
         try await operation.value
@@ -116,6 +119,7 @@ public final class SIPPhone {
     }
     public func setMuted(_ muted: Bool, callID id: UUID) async throws {
         guard let session = media[id] else { throw SIPKitError.invalidState("No media for this call") }
+        if muted { mutedCalls.insert(id) } else { mutedCalls.remove(id) }
         await session.setMuted(muted)
     }
     public func sendDTMF(_ digits: String, callID id: UUID) async throws {
@@ -125,10 +129,10 @@ public final class SIPPhone {
     /// Hold the old call, resume the selected call, and move audio after both succeed.
     public func focusCall(_ id: UUID) async throws {
         guard !focusChanging, !callSetupActive else { throw SIPKitError.invalidState("An audio focus change is in progress") }
+        focusChanging = true; defer { focusChanging = false }
         guard await client.calls.contains(where: { $0.id == id && $0.phase == .active }) else {
             throw SIPKitError.invalidState("The selected call is not active")
         }
-        focusChanging = true; defer { focusChanging = false }
         let previous = focusedCallID, heldPrevious = try await holdPrevious(except: id)
         do {
             try await client.setHeld(false, callID: id)
@@ -158,9 +162,15 @@ public final class SIPPhone {
     public func setSpeaker(_ enabled: Bool) throws { try audio.setSpeaker(enabled) }
 
     public func disconnect() async {
+        recoveryID = UUID(); recovery?.cancel(); recovery = nil
         audioDidDeactivate(); focusedCallID = nil
+        #if os(iOS)
+        audio.reset()
+        #else
+        macAudioSession = nil
+        #endif
+        let sessions = Array(media.values); media.removeAll(); ready.removeAll(); mutedCalls.removeAll(); calls = []
         await client.disconnect()
-        let sessions = Array(media.values); media.removeAll(); ready.removeAll(); calls = []
         for session in sessions { await session.stop() }
     }
     public func negotiatedCodec(for id: UUID) async -> SIPPhoneCodec? {
@@ -170,25 +180,46 @@ public final class SIPPhone {
     /// Confirmed dialogs keep their identifiers while TLS and RTP endpoints change.
     public func recoverConnection() async throws {
         guard !eventsClosed else { throw SIPKitError.invalidState("The event stream closed; create a new endpoint") }
+        if let recovery { try await recovery.value; return }
+        let id = UUID()
+        recoveryID = id
+        let task = Task { try await self.recoverCalls() }
+        recovery = task
+        defer { if recoveryID == id { recovery = nil } }
+        try await task.value
+    }
+
+    private func recoverCalls() async throws {
+        try Task.checkCancellation()
         try await client.reconnect()
         guard let connection = await client.localConnection else { throw SIPKitError.transport("No recovered TLS endpoint") }
+        var firstError: Error?
         for call in await client.calls where call.phase == .recovering {
-            guard var description = try await client.localDescription(call.id) else { continue }
-            let replacement = try RTPAudioSession(ipv6: true), previous = media[call.id]
-            media[call.id] = replacement; ready.remove(call.id); refreshAudio()
-            description.address = connection.localAddress; description.version &+= 1
-            for index in description.media.indices where description.media[index].kind == "audio" && description.media[index].port != 0 {
-                description.media[index].port = replacement.localPort
-                description.media[index].connectionAddress = nil
-                description.media[index].attributes.removeAll { $0.hasPrefix("rtcp:") }
-                description.media[index].attributes.append("rtcp:\(replacement.localPort + 1)")
-            }
-            do { try await client.renegotiate(call.id, description: description); await previous?.stop() }
-            catch {
-                await replacement.stop(); await previous?.stop()
-                if media[call.id] === replacement { media.removeValue(forKey: call.id); ready.remove(call.id) }
-                refreshAudio(); throw error
-            }
+            try Task.checkCancellation()
+            do { try await relocateMedia(for: call.id, address: connection.localAddress) }
+            catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func relocateMedia(for id: UUID, address: String) async throws {
+        guard var description = try await client.localDescription(id) else { return }
+        try Task.checkCancellation()
+        let previous = media[id]
+        let replacement = try RTPAudioSession(ipv6: true, initiallyMuted: mutedCalls.contains(id))
+        media[id] = replacement; ready.remove(id); refreshAudio()
+        description.address = address; description.version &+= 1
+        for index in description.media.indices where description.media[index].kind == "audio" && description.media[index].port != 0 {
+            description.media[index].port = replacement.localPort
+            description.media[index].connectionAddress = nil
+            description.media[index].attributes.removeAll { $0.hasPrefix("rtcp:") }
+            description.media[index].attributes.append("rtcp:\(replacement.localPort + 1)")
+        }
+        do { try await client.renegotiate(id, description: description); await previous?.stop() }
+        catch {
+            await replacement.stop(); await previous?.stop()
+            if media[id] === replacement { media.removeValue(forKey: id); ready.remove(id) }
+            refreshAudio(); throw error
         }
     }
     private func holdPrevious(except id: UUID) async throws -> Bool {
@@ -201,7 +232,7 @@ public final class SIPPhone {
         case .callChanged(let call):
             calls = await client.calls
             if [.ended, .failed].contains(call.phase) {
-                ready.remove(call.id)
+                mutedCalls.remove(call.id); ready.remove(call.id)
                 if let session = media.removeValue(forKey: call.id) { await session.stop() }
                 if focusedCallID == call.id { focusedCallID = nil }
             }
@@ -211,7 +242,9 @@ public final class SIPPhone {
             do {
                 try await session.start(remote: AudioSDP.parameters(in: description))
                 if media[id] === session { ready.insert(id); refreshAudio() }
-            } catch { onAudioError?(error); try? await client.hangUp(id) }
+            } catch {
+                if media[id] === session { onAudioError?(error); try? await client.hangUp(id) }
+            }
         default: break
         }
         if case .dropped = continuation.yield(event) { eventsClosed = true; await disconnect(); continuation.finish() }

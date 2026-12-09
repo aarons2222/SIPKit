@@ -47,8 +47,10 @@ public final class UDPSocket: @unchecked Sendable {
             if ipv6 { pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) } }
             else { pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) } }
         }
-        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
-        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0,
+              fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            let error = errno; Darwin.close(descriptor); throw POSIXError(.init(rawValue: error) ?? .EIO)
+        }
         (datagrams, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(128))
         source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
         source.setEventHandler { [weak self] in self?.read() }

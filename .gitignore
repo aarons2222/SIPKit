@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+.DS_Store
+test-account.local.json
