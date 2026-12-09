@@ -2,3 +2,6 @@
 .swiftpm/
 .DS_Store
 test-account.local.json
+.DS_Store
+Sources/.DS_Store
+.DS_Store
