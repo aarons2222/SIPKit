@@ -1,0 +1,226 @@
+import Foundation
+import Testing
+@testable import SIPKit
+
+private actor FlowPeer: SIPOutboundTransport {
+    nonisolated let wire: TestTransport
+    nonisolated var messages: AsyncThrowingStream<SIPMessage, Error> { wire.messages }
+    private(set) var outbound = false
+    private(set) var timer: UInt32?
+
+    init(_ address: String = "10.0.0.8", port: UInt16 = 52000) {
+        wire = TestTransport(info: .init(localAddress: address, localPort: port))
+    }
+    func connect() async -> SIPConnectionInfo { await wire.connect() }
+    func send(_ message: SIPMessage) async throws { try await wire.send(message) }
+    func close() async { await wire.close() }
+    func setRegistrationKeepAlive(outbound: Bool, flowTimer: UInt32?) { self.outbound = outbound; timer = flowTimer }
+}
+
+private let installation = UUID(uuidString: "04d4f0d7-69b5-4593-a0b9-ca905a0cad60")!
+private let identifiers = ";reg-id=1;+sip.instance=\"<urn:uuid:\(installation.uuidString.lowercased())>\""
+
+private func flowAccount(_ user: String = "270") throws -> SIPAccount {
+    var account = try SIPAccount(username: user, password: "local-test", domain: "example.test")
+    account.registrationInstanceID = installation
+    account.transactionTimeout = .seconds(2)
+    return account
+}
+
+private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader] = []) -> SIPMessage {
+    var response = reply(request, status: status, extra: extra)
+    response["Via"] = request["Via"]!.replacingOccurrences(of: ";rport", with: ";received=198.51.100.30;rport=51678")
+    return response
+}
+
+@Suite(.serialized, .timeLimit(.minutes(1))) struct RegistrationTests {
+    @Test func authenticatedRegistrationRefreshAndRemovalUseTheSameInstance() async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let task = Task { try await client.register() }
+        let initial = try await peer.wire.next(0)
+        #expect(initial.startLine == .request(method: "REGISTER", uri: try SIPURI("sip:example.test:5061")))
+        #expect(initial["To"] == "<sip:270@example.test>")
+        #expect(initial["Expires"] == "300")
+        #expect(initial["Supported"] == "outbound, path")
+        #expect(initial["Contact"] == "<sip:270@10.0.0.8:52000;transport=tls;ob>" + identifiers)
+        let challenge = SIPHeader("WWW-Authenticate", "Digest realm=\"test\",nonce=\"n\",qop=\"auth\"")
+        await peer.wire.inject(mapped(initial, status: 401, extra: [challenge]))
+        let auth = try await peer.wire.next(1)
+        let publicContact = "<sip:270@198.51.100.30:51678;transport=tls;ob>" + identifiers
+        #expect(auth.values(for: "Contact") == [publicContact])
+        #expect(auth["Via"]?.hasPrefix("SIP/2.0/TLS 198.51.100.30:51678;") == true)
+        #expect(auth["Authorization"]?.contains("nc=00000001") == true)
+        var ack = reply(auth, extra: [.init("Require","Outbound"), .init("Flow-Timer","120")])
+        ack["Contact"] = publicContact + ";expires=150"
+        await peer.wire.inject(ack); try await task.value
+        #expect(await peer.outbound)
+        #expect(await peer.timer == 120)
+        guard case .registered(let expiry) = await client.registrationState else { Issue.record("Registration failed"); return }
+        #expect((148...150).contains(expiry.timeIntervalSinceNow))
+
+        let renewal = Task { try await client.register() }
+        let refresh = try await peer.wire.next(2)
+        #expect(refresh["Call-ID"] == initial["Call-ID"] && refresh["From"] == initial["From"])
+        #expect(refresh.cseq?.number == auth.cseq!.number + 1 && refresh["Contact"] == publicContact)
+        await peer.wire.inject(reply(refresh, extra: [.init("Require","outbound")]))
+        try await renewal.value
+        let retirement = Task { try await client.retire() }
+        let removal = try await peer.wire.next(3)
+        #expect(removal["Expires"] == "0" && removal.values(for: "Contact") == [publicContact])
+        #expect(removal["Allow"] == nil)
+        await peer.wire.inject(reply(removal)); try await retirement.value
+        #expect(await peer.wire.closed)
+    }
+
+    @Test func registrarWithoutOutboundGetsAnAtomicNATCorrection() async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let task = Task { try await client.register() }
+        let first = try await peer.wire.next(0)
+        await peer.wire.inject(mapped(first))
+        let update = try await peer.wire.next(1)
+        #expect(update.values(for: "Contact") == ["<sip:270@198.51.100.30:51678;transport=tls;ob>",
+                                                   "<sip:270@10.0.0.8:52000;transport=tls;ob>;expires=0" + identifiers])
+        #expect(update["Call-ID"] == first["Call-ID"])
+        await peer.wire.inject(reply(update))
+        try await task.value
+        #expect(await !peer.outbound)
+        await client.disconnect()
+    }
+
+    @Test func reconnectReplacesAnOutboundFlowWithoutUnregisteringItsSuccessor() async throws {
+        let first = FlowPeer(), second = FlowPeer("10.0.0.9", port: 52001)
+        // The factory is synchronous and transport creation can move between executors.
+        let pool = FlowSequence([first, second])
+        let client = try SIPClient(account: flowAccount(), transportFactory: { pool.next() })
+        let initial = Task { try await client.register() }
+        let start = try await first.wire.next(0)
+        await first.wire.inject(reply(start, extra: [.init("Require","outbound")]))
+        try await initial.value
+        let reconnect = Task { try await client.reconnect() }
+        let replacement = try await second.wire.next(0)
+        #expect(replacement.values(for: "Contact") == ["<sip:270@10.0.0.9:52001;transport=tls;ob>" + identifiers])
+        #expect(replacement["Call-ID"] == start["Call-ID"])
+        await second.wire.inject(reply(replacement, extra: [.init("Require","outbound")]))
+        try await reconnect.value
+        await client.disconnect()
+    }
+
+    @Test func legacyProxyCanDeclineOutboundAndNegotiateALongerRegistration() async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let task = Task { try await client.register() }
+        let offer = try await peer.wire.next(0)
+        await peer.wire.inject(reply(offer, status: 439))
+        let legacy = try await peer.wire.next(1)
+        #expect(legacy["Supported"] == nil && legacy.values(for: "Contact") == ["<sip:270@10.0.0.8:52000;transport=tls>"])
+        await peer.wire.inject(reply(legacy, status: 423, extra: [.init("Min-Expires","600")]))
+        let retry = try await peer.wire.next(2)
+        #expect(retry["Expires"] == "600")
+        await peer.wire.inject(reply(retry))
+        try await task.value
+        let renewal = Task { try await client.register() }
+        let refresh = try await peer.wire.next(3)
+        #expect(refresh["Expires"] == "600" && refresh["Supported"] == nil)
+        await peer.wire.inject(reply(refresh)); try await renewal.value
+        await client.disconnect()
+    }
+
+    @Test func learnedServiceRoutesApplyToInitialCallsAndTheirAuthenticatedRetries() async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let register = try await peer.wire.next(0)
+        let strict = try SIPURI("sip:edge.example.test")
+        let loose = "<sip:service.example.test;lr>"
+        await peer.wire.inject(reply(register, extra: [.init("Service-Route","<\(strict)>, \(loose)")]))
+        try await registration.value
+        let target = try SIPURI("sip:271@example.test")
+        _ = try await client.dial(target, offer: OpusSDP.offer(address: "10.0.0.8", port: 40200))
+        let call = try await peer.wire.next(1)
+        #expect(call.startLine == .request(method: "INVITE", uri: strict))
+        #expect(call.values(for: "Route") == [loose, "<\(target)>"])
+        #expect(call["To"] == "<\(target)>")
+        await peer.wire.inject(reply(call, status: 407, extra: [.init("Proxy-Authenticate","Digest realm=\"test\",nonce=\"route\",qop=\"auth\"")]))
+        let failureAck = try await peer.wire.next(2), retry = try await peer.wire.next(3)
+        #expect(failureAck.values(for: "Route") == call.values(for: "Route"))
+        #expect(retry.startLine == call.startLine && retry.values(for: "Route") == call.values(for: "Route"))
+        #expect(retry["Proxy-Authorization"]?.contains("uri=\"\(strict)\"") == true)
+        await peer.wire.inject(reply(retry, status: 486))
+        _ = try await peer.wire.next(4)
+        await client.disconnect()
+    }
+
+    @Test func overlappingClientsCanRetireAndRenewIndependently() async throws {
+        let oldPeer = FlowPeer(), newPeer = FlowPeer(port: 52001), otherPeer = FlowPeer(port: 52002)
+        let old = try SIPClient(account: flowAccount(), transportFactory: { oldPeer })
+        let new = try SIPClient(account: flowAccount(), transportFactory: { newPeer })
+        let other = try SIPClient(account: flowAccount("271"), transportFactory: { otherPeer })
+        func register(_ client: SIPClient, _ peer: FlowPeer, foreign: String? = nil) async throws -> String {
+            let task = Task { try await client.register() }
+            let request = try await peer.wire.next(0)
+            let contact = try #require(request["Contact"])
+            var extra = [SIPHeader("Require", "outbound")]
+            if let foreign { extra.append(.init("Contact", foreign + ";expires=5")) }
+            extra.append(.init("Contact", contact + ";expires=150"))
+            await peer.wire.inject(reply(request, extra: extra))
+            try await task.value
+            return contact
+        }
+        let first = try await register(old, oldPeer)
+        let second = try await register(new, newPeer, foreign: first)
+        let independent = try await register(other, otherPeer)
+        #expect(first.contains(";reg-id=1;"))
+        #expect(second.contains(";reg-id=2;"))
+        #expect(independent.contains(";reg-id=1;"))
+        guard case .registered(let expiry) = await new.registrationState else { Issue.record("Registration failed"); return }
+        #expect(expiry.timeIntervalSinceNow > 145)
+        let removing = Task { try await old.unregister() }
+        let removal = try await oldPeer.wire.next(1)
+        #expect(removal.values(for: "Contact") == [first] && removal["Expires"] == "0")
+        await oldPeer.wire.inject(reply(removal)); try await removing.value
+        try await old.unregister()
+        try await old.retire()
+        #expect(await oldPeer.wire.count == 2)
+
+        let nextPeer = FlowPeer(port: 52003)
+        let next = try SIPClient(account: flowAccount(), transportFactory: { nextPeer })
+        #expect(try await register(next, nextPeer).contains(";reg-id=1;"))
+        let renewal = Task { try await new.register() }
+        let refresh = try await newPeer.wire.next(1)
+        #expect(refresh.values(for: "Contact") == [second])
+        await newPeer.wire.inject(reply(refresh, extra: [.init("Require", "outbound")]))
+        try await renewal.value
+        await new.disconnect(); await other.disconnect(); await next.disconnect()
+    }
+
+    @Test func aRegistrationInstanceSurvivesConcurrentFirstUseAndRelaunch() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let ids = try await withThrowingTaskGroup(of: UUID.self, returning: Set<UUID>.self) { group in
+            for _ in 0..<10 { group.addTask { try RegistrationIdentity.load(in: temp) } }
+            var result: Set<UUID> = []
+            for try await id in group { result.insert(id) }
+            return result
+        }
+        let reopened = try RegistrationIdentity.load(in: temp)
+        #expect(ids == [reopened])
+    }
+
+    @Test func onlyStreamBoundaryCRLFAcknowledgesAFlowKeepAlive() throws {
+        var decoder = SIPStreamDecoder(), pongs = 0
+        var msg = SIPMessage(.response(status: 200, reason: "OK"))
+        msg.body = Data([13, 10, 13, 10])
+        let bytes = try msg.encoded()
+        for byte in bytes { _ = try decoder.append(Data([byte]), onKeepAlive: { pongs += 1 }) }
+        #expect(pongs == 0)
+        _ = try decoder.append(Data([13]), onKeepAlive: { pongs += 1 })
+        #expect(pongs == 0)
+        _ = try decoder.append(Data([10]) + bytes, onKeepAlive: { pongs += 1 })
+        #expect(pongs == 1)
+    }
+}
+
+private final class FlowSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peers: [FlowPeer]
+    init(_ peers: [FlowPeer]) { self.peers = peers }
+    func next() -> FlowPeer { lock.withLock { peers.removeFirst() } }
+}

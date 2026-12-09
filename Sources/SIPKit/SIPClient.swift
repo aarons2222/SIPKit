@@ -100,9 +100,10 @@ public actor SIPClient {
     private var registrationCSeq: UInt32 = 0
     // The registrar may have applied an update even when its response was lost.
     private var registrationContacts = RegistrationBindings()
-    private var instanceID: UUID?
+    private var outboundLease: OutboundRegistrationLease?
     private var outboundRejected = false
     private var outboundNegotiated = false
+    private var legacyMappedContact = false
     private var contactEndpoint: RegistrationEndpoint?
     private var viaEndpoint: RegistrationEndpoint?
     private var serviceRoutes: [SIPURI] = []
@@ -210,7 +211,8 @@ public actor SIPClient {
     }
     private func openConnection() async throws {
         let generation = UUID(); connectionGeneration = generation
-        contactEndpoint = nil; viaEndpoint = nil; outboundRejected = false; outboundNegotiated = false; serviceRoutes = []
+        contactEndpoint = nil; viaEndpoint = nil; serviceRoutes = []
+        outboundRejected = false; outboundNegotiated = false; legacyMappedContact = false
         let transport = transportFactory(); self.transport = transport
         do {
             let info = try await transport.connect()
@@ -232,8 +234,10 @@ public actor SIPClient {
     }
 
     /// An explicit registration renews the binding on the wire. Concurrent renewals share one transaction.
+    public func register() async throws { try await register(forceRefresh: true) }
+
     /// Pass false to reuse a binding with more than ten seconds remaining.
-    public func register(forceRefresh: Bool = true) async throws {
+    public func register(forceRefresh: Bool) async throws {
         try requireUsableClient()
         let changed = setRegistrationIntent(true)
         try await changeRegistration(enabled: true, forceRefresh: changed || forceRefresh)
@@ -261,11 +265,14 @@ public actor SIPClient {
             else {
                 guard self.calls.isEmpty else { throw Self.unregisterBusy }
                 self.registrationTask?.cancel(); self.registrationTask = nil
-                if self.connectionInfo != nil || !self.registrationContacts.isEmpty {
+                if !self.registrationContacts.isEmpty {
                     try await self.connectForRegistration()
                     _ = try await self.performRegistration(expires: 0)
                 }
-                if self.registrationOperationID == token { self.emit(.registration(.unregistered)) }
+                if self.registrationOperationID == token {
+                    self.outboundLease = nil
+                    self.emit(.registration(.unregistered))
+                }
             }
         }
         registrationOperation = operation
@@ -317,7 +324,7 @@ public actor SIPClient {
         }
     }
     private func scheduleRegistrationRetry() {
-        let delay = retryAfter.map(Double.init) ?? registrationRetryDelay
+        let delay = max(registrationRetryDelay, retryAfter.map(Double.init) ?? 0)
         retryAfter = nil
         registrationRetryDelay = min(registrationRetryDelay * 2, 60)
         scheduleRegistration(after: delay)
@@ -372,6 +379,7 @@ public actor SIPClient {
                 result = .failure(error)
             }
             await self.disconnect()
+            self.outboundLease = nil
             self.eventsClosed = true
             self.eventContinuation.finish()
             try result.get()
@@ -599,10 +607,12 @@ public actor SIPClient {
     private var offersOutbound: Bool { transport is any SIPOutboundTransport && !outboundRejected }
 
     private func registrationContact() throws -> RegistrationContact {
-        if offersOutbound, instanceID == nil {
-            instanceID = try account.registrationInstanceID ?? RegistrationIdentity.load()
+        let identifiesFlow = offersOutbound && !legacyMappedContact
+        if identifiesFlow, outboundLease == nil {
+            let instance = try account.registrationInstanceID ?? RegistrationIdentity.load()
+            outboundLease = OutboundRegistrationLease(account: account, instance: instance)
         }
-        return try RegistrationContact(address: contact(), instance: offersOutbound ? instanceID : nil)
+        return try RegistrationContact(address: contact(), flow: identifiesFlow ? outboundLease?.identifier : nil)
     }
 
     /// Store the externally visible signalling endpoint for this TLS flow only. RTP uses its own address.
@@ -622,9 +632,9 @@ public actor SIPClient {
         let contacts = response.values(for: "Contact").flatMap(Self.headerList)
         let binding = try Self.addressURI(contact.address)
         let own = contacts.first { value in
-            if let instance = contact.instance, let identifier = Self.parameter("+sip.instance", in: value),
+            if let flow = contact.flow, let identifier = Self.parameter("+sip.instance", in: value),
                let regID = Self.parameter("reg-id", in: value) {
-                return identifier.lowercased() == "<urn:uuid:\(instance.uuidString.lowercased())>" && regID == "1"
+                return identifier.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && regID == String(flow.number)
             }
             guard let uri = try? Self.addressURI(value) else { return false }
             return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
@@ -692,13 +702,21 @@ public actor SIPClient {
                 throw Self.responseError(response)
             }
 
-            let outbound = offersOutbound && response.values(for: "Require").flatMap(Self.headerList).contains { $0.lowercased() == "outbound" }
+            let outbound = current.flow != nil && response.values(for: "Require").flatMap(Self.headerList).contains { $0.lowercased() == "outbound" }
             let negotiated = desired == 0 ? 0 : try registrationExpiry(response, for: current, requested: desired)
             let more = registrationContacts.accepted(update, expires: negotiated, outbound: outbound)
             outboundNegotiated = desired > 0 && outbound
             let corrected = learnMapping(from: response, rewriteContact: desired > 0 && !outbound && !correctedSuccessfulResponse)
-            if corrected { correctedSuccessfulResponse = true }
-            if more || corrected { continue }
+            if corrected {
+                // The registrar accepted an ordinary URI binding. Replace it using its observed address.
+                correctedSuccessfulResponse = true
+                legacyMappedContact = true
+            }
+            if more || corrected {
+                challenges.removeAll()
+                retries = 0
+                continue
+            }
 
             if desired == 0 { serviceRoutes = [] }
             else {

@@ -68,6 +68,8 @@ Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMed
 
 When replacing an idle account, call `try await client.retire()`. SIPKit unregisters that account, closes its connection and finishes its event stream. Create a new client for the next account. If unregistration fails, retirement closes the connection and reports the error.
 
+Calling `register()` explicitly asks the registrar to renew the account. The built-in TLS transport shares an installation identifier across launches and assigns independent flow IDs when two clients overlap for the same account. An app that already owns a stable SIP instance UUID can supply it through `SIPAccount.registrationInstanceID`. Keep each account’s PushKit token registration and incoming-call preference in your app’s sign-in and update flow.
+
 For custom call management, keep one `AudioMuteState` per call and pass it to each `RTPAudioSession` created for that call. Call `setMuted(_:)` on that shared state when the user changes mute; a replacement media session then starts with the same setting. `SIPPhone` manages this automatically. If you implement your own microphone capture, discard or silence samples captured while muted before buffering them, so they cannot be sent after unmuting.
 
 ### PBX compatibility and recovery

@@ -58,7 +58,10 @@ public final class SIPPhone {
                             codec: SIPPhoneCodec? = nil) throws {
         try self.init(account: SIPAccount(username: username, password: password, domain: domain, port: port, codec: codec))
     }
-    public func register(forceRefresh: Bool = true) async throws {
+    public func register() async throws {
+        try await register(forceRefresh: true)
+    }
+    private func register(forceRefresh: Bool) async throws {
         guard !eventsClosed else { throw SIPKitError.invalidState("The event stream closed; create a new endpoint") }
         try await client.register(forceRefresh: forceRefresh)
     }

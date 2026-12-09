@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SIPKit
 
-private actor TestTransport: SIPTransport {
+actor TestTransport: SIPTransport {
     nonisolated let messages: AsyncThrowingStream<SIPMessage, Error>
     private let continuation: AsyncThrowingStream<SIPMessage, Error>.Continuation
     private var sent: [SIPMessage] = []
@@ -58,7 +58,7 @@ private func account(timeout: Duration = .seconds(2)) throws -> SIPAccount {
     var account = try SIPAccount(username: "100", password: "test-only-secret", domain: "example.com")
     account.transactionTimeout = timeout; return account
 }
-private func reply(_ request: SIPMessage, status: Int = 200, body: Data = Data(), extra: [SIPHeader] = []) -> SIPMessage {
+func reply(_ request: SIPMessage, status: Int = 200, body: Data = Data(), extra: [SIPHeader] = []) -> SIPMessage {
     var message = SIPMessage(.response(status: status, reason: "Test"), headers: request.headers.filter {
         ["via", "from", "to", "call-id", "cseq"].contains(SIPHeader.canonical($0.name))
     }, body: body)

@@ -89,14 +89,63 @@ struct RegistrationEndpoint: Equatable {
     }
 }
 
+struct OutboundRegistrationID: Hashable, Sendable {
+    let instance: UUID
+    let number: Int
+}
+
+/// Overlapping clients for one address of record must be able to retire independently.
+/// Reconnecting a client keeps its lease. A different account can use reg-id 1 independently.
+final class OutboundRegistrationLease: Sendable {
+    private struct Key: Hashable, Sendable {
+        let instance: UUID
+        let user: String
+        let domain: String
+    }
+
+    private final class Pool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var numbers: [Key: Set<Int>] = [:]
+
+        func acquire(_ key: Key) -> Int {
+            lock.withLock {
+                var number = 1
+                while numbers[key]?.contains(number) == true { number += 1 }
+                numbers[key, default: []].insert(number)
+                return number
+            }
+        }
+
+        func release(_ number: Int, for key: Key) {
+            lock.withLock {
+                numbers[key]?.remove(number)
+                if numbers[key]?.isEmpty == true { numbers[key] = nil }
+            }
+        }
+    }
+
+    private static let pool = Pool()
+    private let key: Key
+    let identifier: OutboundRegistrationID
+
+    init(account: SIPAccount, instance: UUID) {
+        let key = Key(instance: instance, user: account.username, domain: account.identity.host.lowercased())
+        self.key = key
+        identifier = OutboundRegistrationID(instance: instance, number: Self.pool.acquire(key))
+    }
+
+    deinit { Self.pool.release(identifier.number, for: key) }
+}
+
 struct RegistrationContact: Hashable {
     let address: String
-    let instance: UUID?
+    let flow: OutboundRegistrationID?
 
-    var value: String {
-        guard let instance else { return address }
-        return address + ";reg-id=1;+sip.instance=\"<urn:uuid:\(instance.uuidString.lowercased())>\""
+    var identifiers: String {
+        guard let flow else { return "" }
+        return ";reg-id=\(flow.number);+sip.instance=\"<urn:uuid:\(flow.instance.uuidString.lowercased())>\""
     }
+    var value: String { address + identifiers }
 }
 
 /// Retain the contacts sent by this client, including writes whose responses might have been lost.
@@ -118,15 +167,15 @@ struct RegistrationBindings {
             return [contact.value] + removes.map { old in
                 // With outbound, the same instance and reg-id name the NEW binding as well.
                 // Only expire an obsolete legacy address by URI in this transaction.
-                let binding = old.instance == contact.instance ? old.address : old.value
-                return binding + ";expires=0"
+                let identifiers = old.flow == contact.flow ? "" : old.identifiers
+                return old.address + ";expires=0" + identifiers
             }
         }
     }
 
     mutating func prepare(_ contact: RegistrationContact, lifetime: Int) -> Update {
         let now = ContinuousClock.now
-        expirations = expirations.filter { $0.value > now }
+        if lifetime > 0 { expirations = expirations.filter { $0.value > now } }
         let prior = expirations[contact]
         var stale = Array(expirations.keys)
         var replaced: [RegistrationContact] = []
@@ -134,12 +183,10 @@ struct RegistrationBindings {
             stale.removeAll { $0 == contact }
             replaced = stale.filter { old in
                 old.address == contact.address ||
-                    (old == negotiatedOutbound && contact.instance != nil && old.instance == contact.instance)
+                    (old == negotiatedOutbound && contact.flow != nil && old.flow == contact.flow)
             }
             stale.removeAll { replaced.contains($0) }
             expirations[contact] = max(prior ?? now, now + .seconds(lifetime))
-        } else if stale.isEmpty {
-            stale = [contact]
         }
         stale.sort { $0.value < $1.value }
         return Update(contact: contact, lifetime: lifetime, removes: Array(stale.prefix(32)),
