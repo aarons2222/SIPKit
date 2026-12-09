@@ -121,9 +121,7 @@ public actor RTPAudioSession {
         let packet = RTPPacket(payloadType: remote.payloadType, marker: nextMarker, sequenceNumber: sequence,
             timestamp: UInt32(truncatingIfNeeded: timestamp), ssrc: ssrc, payload: payload)
         sequence &+= 1; timestamp &+= UInt64(remote.codec.clockRate / 50); nextMarker = false
-        try await socket.send(packet.encoded())
-        sentPackets &+= 1; sentOctets &+= UInt32(payload.count)
-        lastSentTimestamp = packet.timestamp; lastSentAt = ProcessInfo.processInfo.systemUptime
+        try await transmit(packet, audioTimestamp: packet.timestamp)
     }
     public func sendDTMF(_ digit: Character, durationMilliseconds: Int = 160) async throws {
         guard !dtmfSequenceActive else { throw SIPKitError.invalidState("A DTMF sequence is in progress") }
@@ -153,6 +151,8 @@ public actor RTPAudioSession {
         nextEventStart = start + UInt64(durationMilliseconds + 50) * UInt64(remote.codec.clockRate) / 1_000
         let eventTimestamp = UInt32(truncatingIfNeeded: (start * UInt64(remote.telephoneEventClock)) / UInt64(remote.codec.clockRate))
         let steps = (durationMilliseconds + 19) / 20
+        let ticksPerStep = UInt64(remote.codec.clockRate / 50)
+        let end = start + UInt64(steps) * ticksPerStep
         for index in 1...steps {
             try Task.checkCancellation()
             guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
@@ -160,20 +160,30 @@ public actor RTPAudioSession {
             let event = try TelephoneEvent(digit: digit, ended: index == steps, duration: duration)
             let packet = RTPPacket(payloadType: payload, marker: index == 1, sequenceNumber: sequence,
                                    timestamp: eventTimestamp, ssrc: ssrc, payload: event.encoded)
-            sequence &+= 1; try await socket.send(packet.encoded())
+            sequence &+= 1
+            let position = start + UInt64(index - 1) * ticksPerStep
+            try await transmit(packet, audioTimestamp: UInt32(truncatingIfNeeded: position))
             if index < steps { try await Task.sleep(for: .milliseconds(20)) }
             else {
                 for _ in 0..<2 {
                     try await Task.sleep(for: .milliseconds(20))
                     guard canSendEvents, mediaGeneration == generation else { throw CancellationError() }
                     var repeatPacket = packet; repeatPacket.marker = false; repeatPacket.sequenceNumber = sequence
-                    sequence &+= 1; try await socket.send(repeatPacket.encoded())
+                    sequence &+= 1
+                    try await transmit(repeatPacket, audioTimestamp: UInt32(truncatingIfNeeded: end))
                 }
             }
         }
         if mediaGeneration == generation {
-            timestamp = max(timestamp, start + UInt64(steps * 20) * UInt64(remote.codec.clockRate) / 1_000)
+            timestamp = max(timestamp, end)
         }
+    }
+    private func transmit(_ packet: RTPPacket, audioTimestamp: UInt32) async throws {
+        let generation = mediaGeneration
+        try await socket.send(packet.encoded())
+        guard mediaGeneration == generation else { return }
+        sentPackets &+= 1; sentOctets &+= UInt32(packet.payload.count)
+        lastSentTimestamp = audioTimestamp; lastSentAt = ProcessInfo.processInfo.systemUptime
     }
     private var canSendEvents: Bool {
         !stopped && !starting && !held && (remote?.direction == .sendrecv || remote?.direction == .recvonly)
@@ -189,8 +199,14 @@ public actor RTPAudioSession {
         remote = nil; jitter.reset()
     }
     private func receive(_ data: Data) {
-        guard let remote, let packet = try? RTPPacket(data: data), packet.payloadType == remote.payloadType else { return }
-        guard let samples = try? codec.packetSamples(packet.payload) else { return }
+        guard let remote, let packet = try? RTPPacket(data: data) else { return }
+        if packet.payloadType == remote.telephoneEventPayloadType {
+            if remoteSSRC == packet.ssrc, packet.payload.count >= 4 {
+                statistics.receive(packet, arrival: ProcessInfo.processInfo.systemUptime, measureJitter: false)
+            }
+            return
+        }
+        guard packet.payloadType == remote.payloadType, let samples = try? codec.packetSamples(packet.payload) else { return }
         if let remoteSSRC, remoteSSRC != packet.ssrc {
             guard let candidate = candidateSource, candidate.ssrc == packet.ssrc,
                   candidate.sequence &+ 1 == packet.sequenceNumber else {

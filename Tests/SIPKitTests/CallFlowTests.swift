@@ -8,6 +8,7 @@ private actor TestTransport: SIPTransport {
     private var sent: [SIPMessage] = []
     private var waiting: [Int: (CheckedContinuation<SIPMessage, Error>, Task<Void, Never>)] = [:]
     private let info: SIPConnectionInfo
+    private var failingStatus: Int?
     private var pausedStatus: Int?
     private var heldSend: CheckedContinuation<Void, Never>?
     init(info: SIPConnectionInfo = .init(localAddress: "192.0.2.10", localPort: 50610)) {
@@ -17,9 +18,13 @@ private actor TestTransport: SIPTransport {
     func failConnection() { continuation.finish(throwing: SIPKitError.transport("test route change")) }
     func pauseNextResponse(_ status: Int) { pausedStatus = status }
     func resumeSend() { heldSend?.resume(); heldSend = nil }
-    func send(_ message: SIPMessage) async {
+    func failNextResponse(_ status: Int) { failingStatus = status }
+    func send(_ message: SIPMessage) async throws {
         let index = sent.count; sent.append(message)
         if let (pending, timeout) = waiting.removeValue(forKey: index) { timeout.cancel(); pending.resume(returning: message) }
+        if let failingStatus, message.status == failingStatus {
+            self.failingStatus = nil; throw SIPKitError.transport("Write failed")
+        }
         if message.status == pausedStatus, pausedStatus != nil {
             pausedStatus = nil
             await withCheckedContinuation { heldSend = $0 }
@@ -81,7 +86,105 @@ private func nextCall(_ phase: SIPCallPhase, events: inout AsyncStream<SIPEvent>
     throw SIPKitError.invalidState("Event stream ended")
 }
 
+private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator) async throws -> AudioMediaParameters {
+    while let event = await events.next() {
+        if case .remoteMedia(let call, let description) = event, call == id {
+            // This is also how the iOS app starts its media engine.
+            return try AudioSDP.parameters(in: description)
+        }
+    }
+    throw SIPKitError.invalidState("Event stream ended")
+}
+
 @Suite(.timeLimit(.minutes(1))) struct CallFlowTests {
+    @Test func incomingMediaUsesOnlyTheAgreedPayloadsAtThePeerAddress() async throws {
+        let peer = TestTransport()
+        var configuration = try account(); configuration.codecs = [.pcma]
+        let client = SIPClient(account: configuration, transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        var invite = try incoming()
+        let offer = try AudioSDP.offer(address: "192.0.2.20", port: 42000)
+        invite.body = try offer.encoded()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        var answer = try await client.audioAnswer(call.id, port: 41000)
+        answer.media[0].formats = ["8"] // This endpoint declines telephone events.
+        try await client.answer(call.id, description: answer)
+        let media = try await nextMedia(call.id, events: &events)
+        #expect(media.address == "192.0.2.20" && media.port == 42000)
+        #expect(media.codec == .pcma && media.telephoneEventPayloadType == nil)
+        #expect(await client.negotiatedCodec(for: call.id) == .pcma)
+        await client.disconnect()
+    }
+
+    @Test func aRemoteReinviteCanChangeTheCodecOnAnOutgoingDialog() async throws {
+        let peer = TestTransport()
+        var configuration = try account(); configuration.codecs = [.pcma, .opus]
+        let client = SIPClient(account: configuration, transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let offer = try await client.audioOffer(port: 41000)
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: offer)
+        let invite = try await peer.next(0)
+        let answer = try AudioSDP.answer(to: offer, address: "192.0.2.20", port: 42000, codecs: [.opus])
+        let response = reply(invite, body: try answer.encoded())
+        await peer.inject(response); _ = try await nextCall(.active, events: &events)
+        #expect(await client.negotiatedCodec(for: id) == .opus)
+        var change = try inDialog("INVITE", invite: invite, to: #require(invite["From"]), sequence: 77)
+        change["From"] = response["To"]; change["Contact"] = response["Contact"]
+        change["Content-Type"] = "application/sdp"
+        change.body = try AudioSDP.offer(address: "192.0.2.30", port: 43000, codecs: [.opus, .pcma]).encoded()
+        await peer.inject(change)
+        let accepted = try await peer.next(2)
+        #expect(accepted.status == 200)
+        let media = try await nextMedia(id, events: &events)
+        #expect(media.codec == .pcma && media.telephoneEventClock == 8_000)
+        #expect(media.address == "192.0.2.30" && media.port == 43000)
+        #expect(await client.negotiatedCodec(for: id) == .pcma)
+        await client.disconnect()
+    }
+
+    @Test func failedAnswerWriteReleasesTheCallSlot() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        await peer.inject(try incoming()); let call = try await nextCall(.incoming, events: &events)
+        let answer = try await client.audioAnswer(call.id, port: 41000)
+        await peer.failNextResponse(200)
+        await #expect(throws: SIPKitError.self) { try await client.answer(call.id, description: answer) }
+        #expect(try await nextCall(.failed, events: &events).id == call.id)
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func registrationUsesItsOwnContactAndNeverRenewsOnRemoval() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registering = Task { try await client.register() }
+        let request = try await peer.next(0)
+        let own = try #require(request["Contact"]).split(separator: ">")[0] + ">"
+        var response = reply(request)
+        response["Contact"] = "<sip:desk@192.0.2.33>;expires=0, " + own + ";expires=150"
+        response["Expires"] = "1"
+        await peer.inject(response); try await registering.value
+        guard case .registered(let expiry) = await client.registrationState else { Issue.record("Expected a binding"); return }
+        #expect((145...151).contains(expiry.timeIntervalSinceNow))
+        let removal = Task { try await client.unregister() }
+        let removing = try await peer.next(1)
+        await peer.inject(reply(removing, status: 423, extra: [.init("Min-Expires", "600")]))
+        await #expect(throws: SIPKitError.self) { try await removal.value }
+        #expect(await peer.count == 2)
+        await client.disconnect()
+    }
+
+    @Test func requiredExtensionsAreReportedBeforePresentingAnIncomingCall() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var invite = try incoming(); invite["Require"] = "100rel, timer"
+        await peer.inject(invite)
+        let response = try await peer.next(0)
+        #expect(response.status == 420 && response["Unsupported"] == "100rel, timer")
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
     @Test func cancellingBeforeDialPreparationPreventsTheINVITE() async throws {
         let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
         try await client.connect()

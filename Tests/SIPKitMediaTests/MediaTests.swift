@@ -84,6 +84,7 @@ func malformedRTPIsRejected(_ data: Data) { #expect(throws: RTPError.self) { try
     try await sender.sendDTMFSequence("#1")
     let packets = await received.value
     #expect(packets.count == 20)
+    #expect(Set(packets.map(\.timestamp)).count == 2)
     for (digit, group) in zip([UInt8(11), 1], [Array(packets.prefix(10)), Array(packets.suffix(10))]) {
         #expect(group.allSatisfy { $0.payload.first == digit })
         #expect(group.filter { $0.payload.count == 4 && $0.payload[1] & 0x80 != 0 }.count == 3)
@@ -173,4 +174,60 @@ func voiceTravelsAcrossRealRTPSocketPairs(_ codec: AudioCodec) async throws {
     let result = await collected.value
     #expect(result.0 == 6); #expect(result.1 > 1)
     await sender.stop(); await receiver.stop()
+}
+
+@Test func jitterRefillsAfterSilenceAndTimestampDiscontinuities() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ sequence: UInt16, _ timestamp: UInt32) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: sequence, timestamp: timestamp, ssrc: 5, payload: Data([1]))
+    }
+    let initial = packet(1, 0), next = packet(2, 960)
+    buffer.insert(initial); buffer.insert(next)
+    #expect(buffer.pop() == .packet(initial)); #expect(buffer.pop() == .packet(next))
+    let afterSilence = packet(3, 480_000), following = packet(4, 480_960)
+    buffer.insert(afterSilence); buffer.insert(following)
+    #expect(buffer.pop() == .packet(afterSilence)); #expect(buffer.pop() == .packet(following))
+    #expect(buffer.pop() == .lost); #expect(buffer.pop() == .lost); #expect(buffer.pop() == .waiting)
+}
+
+@Test func keypadEventsRespectTheNegotiatedDirection() async throws {
+    let session = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    let offer = try AudioSDP.offer(address: "127.0.0.1", port: peer.localPort).withDirection(.sendonly)
+    try await session.start(remote: AudioSDP.parameters(in: offer))
+    await #expect(throws: SIPKitError.self) { try await session.sendDTMF("1") }
+    await session.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) func aMutedReplacementStartsWithSilentMicrophonePackets() async throws {
+    let session = try RTPAudioSession(ipv6: true, initiallyMuted: true), peer = try UDPSocket()
+    defer { peer.close() }
+    let endpoint = try AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcmu])
+    try await session.start(remote: AudioSDP.parameters(in: endpoint))
+    try await peer.connect(host: "127.0.0.1", port: session.localPort)
+    var datagrams = peer.datagrams.makeAsyncIterator()
+    let speech = [Float](repeating: 0.5, count: 960)
+    try await session.send(samples: speech)
+    let first = await datagrams.next()
+    let silent = try RTPPacket(data: #require(first))
+    #expect(silent.payload == Data(repeating: 0xff, count: 160))
+    await session.setMuted(false)
+    try await session.send(samples: speech)
+    let second = await datagrams.next()
+    let audible = try RTPPacket(data: #require(second))
+    #expect(audible.payload != silent.payload)
+    await session.stop()
+}
+
+@Test func telephoneEventsCountInRTCPWithoutDistortingAudioJitter() throws {
+    var stats = RTPReceptionStatistics(clockRate: 8_000)
+    var audio = RTPPacket(payloadType: 8, sequenceNumber: 1, timestamp: 8_000, ssrc: 1, payload: Data([0]))
+    stats.receive(audio, arrival: 1)
+    let tone = RTPPacket(payloadType: 101, sequenceNumber: 2, timestamp: 48_000, ssrc: 1, payload: Data([1, 0, 0, 1]))
+    stats.receive(tone, arrival: 1.01, measureJitter: false)
+    audio.sequenceNumber = 3; audio.timestamp = 8_160
+    stats.receive(audio, arrival: 1.02)
+    let snapshot = stats.report(lastSR: 0, delay: 0)
+    let report = try #require(snapshot)
+    #expect(report.cumulativeLost == 0 && report.jitter == 0)
 }

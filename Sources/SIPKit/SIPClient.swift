@@ -308,6 +308,7 @@ public actor SIPClient {
             return
         }
         if let operation = hangupOperations[id] { try await operation.value; return }
+        if !record.established, record.call.phase == .ending { return }
         let operation = Task { try await self.performHangup(id) }
         hangupOperations[id] = operation
         defer { hangupOperations.removeValue(forKey: id) }
@@ -633,9 +634,11 @@ public actor SIPClient {
                 } else { complete(key, result: .success(message)) }
             } else if (200...299).contains(status), message.cseq?.method == "INVITE",
                       let id = records.first(where: { $0.value.call.dialogID == message["Call-ID"] && $0.value.call.outgoing })?.key {
-                if records[id]?.endedAt != nil, message.cseq?.number == records[id]?.invite.cseq?.number {
+                guard let record = records[id],
+                      Self.parameter("tag", in: message["From"] ?? "") == Self.parameter("tag", in: record.localHeader) else { return }
+                if record.endedAt != nil, Self.transactionKey(record.invite) == key {
                     try? await closeLateAnswer(message, id: id)
-                } else if Self.parameter("tag", in: message["To"] ?? "") == Self.parameter("tag", in: records[id]!.remoteHeader) {
+                } else if let tag = Self.parameter("tag", in: message["To"] ?? ""), tag == Self.parameter("tag", in: record.remoteHeader) {
                     try? await sendDialogACK(id, cseq: message.cseq!.number)
                 }
             }
@@ -725,15 +728,10 @@ public actor SIPClient {
         guard !record.offerPending else { try await respond(to: message, code: 491, reason: "Request Pending"); return }
         guard message.cseq!.number > record.remoteCSeq, let local = record.localSDP else { try await respond(to: message, code: 500, reason: "CSeq Out Of Order"); return }
         let remote = try Self.sdp(in: message)
-        let remoteParameters = try AudioSDP.parameters(in: remote, codecs: account.codecs)
         let localParameters = try AudioSDP.parameters(in: local)
         var answer = try AudioSDP.answer(to: remote, address: localParameters.address, port: localParameters.port,
                                        sessionID: local.sessionID, version: local.version &+ 1, codecs: account.codecs)
-        if record.call.localHeld {
-            // A remote stream that can receive may still receive our hold media.
-            let direction: MediaDirection = [.sendrecv, .recvonly].contains(remoteParameters.direction) ? .sendonly : .inactive
-            answer = answer.withDirection(direction)
-        }
+        if record.call.localHeld { answer = answer.withDirection(.inactive) }
         let accepted = try AudioSDP.validateAnswer(answer, to: remote, codecs: account.codecs)
         record.remoteCSeq = message.cseq!.number; record.awaitingACK = message.cseq!.number
         record.remoteSDP = remote; record.localSDP = answer; record.offerPending = true
@@ -742,7 +740,8 @@ public actor SIPClient {
         let response: SIPMessage
         do { response = try await respond(to: message, code: 200, reason: "OK", to: record.localHeader, description: answer) }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
-        guard let current = records[id], current.endedAt == nil else { return }
+        guard let current = records[id], current.endedAt == nil, current.call.phase != .ending,
+              current.remoteCSeq == record.remoteCSeq else { return }
         records[id]?.answerResponse = response
         if current.awaitingACK != nil { scheduleAnswerRetransmission(id) }
         publishMedia(remote, accepted: accepted, answeringLocally: true, id: id)
@@ -760,12 +759,14 @@ public actor SIPClient {
         if let description { response.body = try description.encoded(); response["Content-Type"] = "application/sdp" }
         guard let transport else { throw SIPKitError.transport("No active SIP transport") }
         let key = Self.transactionKey(request)
+        let generation = connectionGeneration
         if let key { serverCache[key] = CachedResponse(message: response, expires: Date().addingTimeInterval(64)) }
         do { try await transport.send(response) }
         catch {
-            if let key, serverCache[key]?.message == response { serverCache.removeValue(forKey: key) }
+            if connectionGeneration == generation, let key, serverCache[key]?.message == response { serverCache.removeValue(forKey: key) }
             throw error
         }
+        guard connectionGeneration == generation else { throw CancellationError() }
         return response
     }
     private func scheduleAnswerRetransmission(_ id: UUID) {

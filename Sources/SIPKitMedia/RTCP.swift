@@ -117,15 +117,17 @@ struct RTPReceptionStatistics: Sendable {
     private var seen: Set<UInt32> = []
     private var transit: UInt32?
     private var jitter: Double = 0
-    mutating func receive(_ packet: RTPPacket, arrival: TimeInterval) {
+    mutating func receive(_ packet: RTPPacket, arrival: TimeInterval, measureJitter: Bool = true) {
         if ssrc == nil { ssrc = packet.ssrc; base = UInt32(packet.sequenceNumber); highest = base }
         guard ssrc == packet.ssrc else { return }
         let delta = Int16(bitPattern: packet.sequenceNumber &- UInt16(truncatingIfNeeded: highest))
         if delta < 0, UInt32(-Int32(delta)) > highest { return }
         let extended = delta >= 0 ? highest &+ UInt32(delta) : highest &- UInt32(-Int32(delta))
-        guard extended >= base, !seen.contains(extended) else { return }
+        guard extended >= base, !seen.contains(extended),
+              extended >= highest || highest - extended < 512 else { return }
         highest = max(highest, extended); seen.insert(extended); received &+= 1
         if seen.count > 512 { seen = seen.filter { highest &- $0 < 512 } }
+        guard measureJitter else { return }
         let current = UInt32(truncatingIfNeeded: UInt64(max(0, arrival) * clockRate)) &- packet.timestamp
         if let transit { jitter += (Double(abs(Int64(Int32(bitPattern: current &- transit)))) - jitter) / 16 }
         transit = current

@@ -21,7 +21,7 @@ enum SIPKitProbe {
                     print("SIPKit: \(kind.rtpName), 8 kHz RTP / 48 kHz PCM, 20 ms, \(encoded.count) encoded bytes, \(decoded.count) decoded samples")
                 }
             case "register":
-                let client = try SIPClient(account: configuredAccount())
+                let client = try SIPClient(account: configuredAccount(file: fileConfiguration()))
                 do {
                     try await client.register()
                     print("TLS registration succeeded")
@@ -44,8 +44,8 @@ enum SIPKitProbe {
             exit(1)
         }
     }
-    private static func configuredAccount() throws -> SIPAccount {
-        if let file = try fileConfiguration() {
+    private static func configuredAccount(file: ProbeConfiguration?) throws -> SIPAccount {
+        if let file {
             var account = try SIPAccount(username: file.username, password: file.password, domain: file.domain,
                                          host: file.host, port: file.port ?? 5061, codec: file.codec)
             if let codecs = file.codecs {
@@ -61,7 +61,11 @@ enum SIPKitProbe {
               let domain = environment["SIPKIT_DOMAIN"], !password.isEmpty else {
             throw SIPKitError.invalidState("Set SIPKIT_USER, SIPKIT_PASSWORD and SIPKIT_DOMAIN locally; do not put credentials in command arguments")
         }
-        let port = environment["SIPKIT_PORT"].flatMap(UInt16.init) ?? 5061
+        let port: UInt16
+        if let text = environment["SIPKIT_PORT"] {
+            guard let value = UInt16(text), value > 0 else { throw SIPKitError.invalidState("SIPKIT_PORT must be 1...65535") }
+            port = value
+        } else { port = 5061 }
         let codec: AudioCodec?
         if let name = environment["SIPKIT_CODEC"] {
             guard let parsed = AudioCodec(rawValue: name.lowercased()) else { throw SIPKitError.invalidState("SIPKIT_CODEC must be opus, pcmu or pcma") }
@@ -70,18 +74,19 @@ enum SIPKitProbe {
         return try SIPAccount(username: user, password: password, domain: domain, host: environment["SIPKIT_HOST"], port: port, codec: codec)
     }
     private static func call(destination: SIPURI, seconds: Int) async throws {
-        let client = try SIPClient(account: configuredAccount())
-        let mediaAddress = try fileConfiguration()?.mediaAddress ?? ProcessInfo.processInfo.environment["SIPKIT_MEDIA_ADDRESS"]
+        let file = try fileConfiguration()
+        let client = try SIPClient(account: configuredAccount(file: file))
+        let mediaAddress = file?.mediaAddress ?? ProcessInfo.processInfo.environment["SIPKIT_MEDIA_ADDRESS"]
         let media = try RTPAudioSession(ipv6: true)
         var sender: Task<Void, Never>?
         var timer: Task<Void, Never>?
+        var callFailure: SIPKitError?
         do {
             try await client.register()
             guard let info = await client.localConnection else { throw SIPKitError.invalidState("No TLS address") }
             let address = mediaAddress ?? info.localAddress
             let offer = try await client.audioOffer(port: media.localPort, address: address)
             let id = try await client.dial(destination, offer: offer)
-            timer = Task { try? await Task.sleep(for: .seconds(seconds)); if !Task.isCancelled { try? await client.hangUp(id) } }
             eventLoop: for await event in client.events {
                 switch event {
                 case .remoteMedia(let callID, let description) where callID == id:
@@ -97,12 +102,26 @@ enum SIPKitProbe {
                     } }
                 case .callChanged(let call) where call.id == id:
                     print("Call \(call.phase.rawValue)")
-                    if [.ended, .failed].contains(call.phase) { break eventLoop }
+                    if call.phase == .active, timer == nil {
+                        timer = Task {
+                            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                            try? await client.hangUp(id)
+                        }
+                    }
+                    if [.ended, .failed].contains(call.phase) {
+                        if call.phase == .failed || timer == nil {
+                            callFailure = .invalidState("Test call ended with SIP status \(call.lastStatus) and reason \(String(describing: call.endReason))")
+                        }
+                        break eventLoop
+                    }
+                case .disconnected(let reason):
+                    throw SIPKitError.transport(reason)
                 default: break
                 }
             }
             timer?.cancel(); sender?.cancel(); await media.stop()
-            try? await client.unregister(); await client.disconnect()
+            try await client.unregister(); await client.disconnect()
+            if let callFailure { throw callFailure }
         } catch { timer?.cancel(); sender?.cancel(); await media.stop(); await client.disconnect(); throw error }
     }
     private struct ProbeConfiguration: Decodable {

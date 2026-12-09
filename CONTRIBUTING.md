@@ -17,7 +17,7 @@ The offline tests exercise SIP transactions, codec negotiation, audio callbacks 
 
 ## Test with a PBX and iPhone
 
-Copy the [example configuration](Examples/pbx.example.json) to a private local file. Use a designated test account and destination. The probe’s call command places a real call and sends a quiet 440 Hz tone. The optional duration is 1–60 seconds.
+Copy the [example configuration](Examples/pbx.example.json) to a private local file. Use a designated test account and destination. The probe’s call command places a real call and sends a quiet 440 Hz tone. The optional duration is 1–60 seconds of connected time.
 
 ```sh
 export SIPKIT_CONFIG='/absolute/path/test-account.local.json'
