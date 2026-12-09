@@ -1,0 +1,441 @@
+import Foundation
+import Testing
+@testable import SIPKit
+
+private actor TestTransport: SIPTransport {
+    nonisolated let messages: AsyncThrowingStream<SIPMessage, Error>
+    private let continuation: AsyncThrowingStream<SIPMessage, Error>.Continuation
+    private var sent: [SIPMessage] = []
+    private var waiting: [Int: (CheckedContinuation<SIPMessage, Error>, Task<Void, Never>)] = [:]
+    private let info: SIPConnectionInfo
+    private var pausedStatus: Int?
+    private var heldSend: CheckedContinuation<Void, Never>?
+    init(info: SIPConnectionInfo = .init(localAddress: "192.0.2.10", localPort: 50610)) {
+        self.info = info; (messages, continuation) = AsyncThrowingStream.makeStream()
+    }
+    func connect() -> SIPConnectionInfo { info }
+    func failConnection() { continuation.finish(throwing: SIPKitError.transport("test route change")) }
+    func pauseNextResponse(_ status: Int) { pausedStatus = status }
+    func resumeSend() { heldSend?.resume(); heldSend = nil }
+    func send(_ message: SIPMessage) async {
+        let index = sent.count; sent.append(message)
+        if let (pending, timeout) = waiting.removeValue(forKey: index) { timeout.cancel(); pending.resume(returning: message) }
+        if message.status == pausedStatus, pausedStatus != nil {
+            pausedStatus = nil
+            await withCheckedContinuation { heldSend = $0 }
+        }
+    }
+    func close() { continuation.finish() }
+    func inject(_ message: SIPMessage) { continuation.yield(message) }
+    var count: Int { sent.count }
+    func next(_ index: Int) async throws -> SIPMessage {
+        if index < sent.count { return sent[index] }
+        return try await withCheckedThrowingContinuation { pending in
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                await self?.expire(index)
+            }
+            waiting[index] = (pending, timeout)
+        }
+    }
+    private func expire(_ index: Int) { waiting.removeValue(forKey: index)?.0.resume(throwing: SIPKitError.timedOut) }
+}
+
+private final class TestTransportSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var transports: [TestTransport]
+    init(_ transports: [TestTransport]) { self.transports = transports }
+    func next() -> TestTransport { lock.withLock { transports.removeFirst() } }
+}
+
+private func account(timeout: Duration = .seconds(2)) throws -> SIPAccount {
+    var account = try SIPAccount(username: "100", password: "test-only-secret", domain: "example.com")
+    account.transactionTimeout = timeout; return account
+}
+private func reply(_ request: SIPMessage, status: Int = 200, body: Data = Data(), extra: [SIPHeader] = []) -> SIPMessage {
+    var message = SIPMessage(.response(status: status, reason: "Test"), headers: request.headers.filter {
+        ["via", "from", "to", "call-id", "cseq"].contains(SIPHeader.canonical($0.name))
+    }, body: body)
+    if status > 100, SIPClient.parameter("tag", in: message["To"] ?? "") == nil { message["To"] = (message["To"] ?? "") + ";tag=peer-tag" }
+    message["Contact"] = "<sip:200@192.0.2.20:5061;transport=tls>"
+    if !body.isEmpty { message["Content-Type"] = "application/sdp" }
+    message.headers += extra; return message
+}
+private func incoming(callID: String = UUID().uuidString) throws -> SIPMessage {
+    SIPMessage(.request(method: "INVITE", uri: try SIPURI("sip:100@example.com")), headers: [
+        .init("Via", "SIP/2.0/TLS 192.0.2.20:5061;branch=z9hG4bK\(UUID().uuidString)"),
+        .init("From", "\"Alice\" <sip:200@example.com>;tag=peer-tag"), .init("To", "<sip:100@example.com>"),
+        .init("Call-ID", callID), .init("CSeq", "42 INVITE"),
+        .init("Contact", "<sip:200@192.0.2.20:5061;transport=tls>"), .init("Content-Type", "application/sdp")
+    ], body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded())
+}
+private func inDialog(_ method: String, invite: SIPMessage, to: String, sequence: UInt32) throws -> SIPMessage {
+    var request = invite
+    request.startLine = .request(method: method, uri: try SIPURI("sip:100@example.com")); request.body = Data()
+    request["Via"] = "SIP/2.0/TLS 192.0.2.20:5061;branch=z9hG4bK\(UUID().uuidString)"
+    request["CSeq"] = "\(sequence) \(method)"; request["To"] = to; request["Content-Type"] = nil
+    return request
+}
+private func nextCall(_ phase: SIPCallPhase, events: inout AsyncStream<SIPEvent>.Iterator) async throws -> SIPCall {
+    while let event = await events.next() { if case .callChanged(let call) = event, call.phase == phase { return call } }
+    throw SIPKitError.invalidState("Event stream ended")
+}
+
+@Suite(.timeLimit(.minutes(1))) struct CallFlowTests {
+    @Test func cancellingBeforeDialPreparationPreventsTheINVITE() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        let id = UUID()
+        try await client.hangUp(id)
+        await #expect(throws: CancellationError.self) {
+            try await client.dial(SIPURI("sip:200@example.com"),
+                                  offer: OpusSDP.offer(address: "192.0.2.10", port: 40000), id: id)
+        }
+        #expect(await peer.count == 0)
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func ringingHasItsOwnDeadlineAfterTheFirstProvisional() async throws {
+        var configuration = try account(timeout: .milliseconds(30))
+        configuration.inviteRingingTimeout = .seconds(2)
+        let peer = TestTransport(), client = SIPClient(account: configuration, transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, status: 180)); _ = try await nextCall(.ringing, events: &events)
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(await client.calls.first?.phase == .ringing)
+        try await client.hangUp(id)
+        let cancel = try await peer.next(1); #expect(cancel.method == "CANCEL")
+        await peer.inject(reply(cancel)); await peer.inject(reply(invite, status: 487))
+        _ = try await nextCall(.ended, events: &events)
+        await client.disconnect()
+    }
+
+    @Test func expiredRingingCancelsAndClosesALateSuccessfulAnswer() async throws {
+        var configuration = try account(timeout: .milliseconds(100))
+        configuration.inviteRingingTimeout = .milliseconds(40)
+        let peer = TestTransport(), client = SIPClient(account: configuration, transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        _ = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0); await peer.inject(reply(invite, status: 180))
+        _ = try await nextCall(.failed, events: &events)
+        let cancel = try await peer.next(1); #expect(cancel.method == "CANCEL")
+        await peer.inject(reply(cancel))
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        #expect(try await peer.next(2).method == "ACK")
+        let bye = try await peer.next(3); #expect(bye.method == "BYE")
+        await peer.inject(reply(bye))
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func ACKArrivingBeforeAnswerWriteCompletionDoesNotRegressCallState() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let invite = try incoming(); await peer.inject(invite); _ = try await peer.next(0)
+        let call = try await nextCall(.incoming, events: &events)
+        await peer.pauseNextResponse(200)
+        let answering = Task {
+            try await client.answer(call.id, description: OpusSDP.answer(to: SessionDescription(data: invite.body), address: "192.0.2.10", port: 40000))
+        }
+        let accepted = try await peer.next(1)
+        _ = try await nextCall(.connecting, events: &events)
+        await peer.inject(try inDialog("ACK", invite: invite, to: accepted["To"]!, sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        await peer.resumeSend(); try await answering.value
+        let next = await events.next()
+        if case .remoteMedia(let id, _) = next { #expect(id == call.id) }
+        else { Issue.record("Answer completion published stale call state after ACK") }
+        #expect(await client.calls.first?.phase == .active)
+        await client.disconnect()
+    }
+    @Test func registrationAuthenticatesRefreshesCSeqAndUnregisters() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let first = try await peer.next(0)
+        #expect(first.method == "REGISTER"); #expect(first["Contact"]?.contains("transport=tls") == true)
+        await peer.inject(reply(first, status: 401, extra: [.init("WWW-Authenticate", "Digest realm=\"example.com\",nonce=\"nonce\",qop=\"auth\",algorithm=SHA-256")]))
+        let second = try await peer.next(1)
+        #expect(second.cseq?.number == first.cseq!.number + 1)
+        #expect(second["Authorization"]?.contains("algorithm=SHA-256") == true)
+        #expect(second["Call-ID"] == first["Call-ID"])
+        await peer.inject(reply(second, extra: [.init("Expires", "60")]))
+        try await registration.value
+        let unregistration = Task { try await client.unregister() }
+        let third = try await peer.next(2); #expect(third["Expires"] == "0")
+        await peer.inject(reply(third)); try await unregistration.value
+        await client.disconnect()
+    }
+
+    @Test func unregisterWaitsForAnInFlightRegistration() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let first = try await peer.next(0)
+        let unregistering = Task { try await client.unregister() }
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(await peer.count == 1)
+        await peer.inject(reply(first)); try await registration.value
+        let removal = try await peer.next(1); #expect(removal["Expires"] == "0")
+        await peer.inject(reply(removal)); try await unregistering.value
+        #expect(await client.registrationState == .unregistered)
+        await client.disconnect()
+    }
+
+    @Test func initialINVITERetainsProxyAndRegistrarAuthentication() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        _ = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"proxy\",nonce=\"proxy-nonce\",qop=\"auth\"")]))
+        #expect(try await peer.next(1).method == "ACK")
+        let proxyRetry = try await peer.next(2); #expect(proxyRetry["Proxy-Authorization"] != nil)
+        await peer.inject(reply(proxyRetry, status: 401, extra: [.init("WWW-Authenticate", "Digest realm=\"registrar\",nonce=\"registrar-nonce\",qop=\"auth\"")]))
+        #expect(try await peer.next(3).method == "ACK")
+        let authorized = try await peer.next(4)
+        #expect(authorized["Proxy-Authorization"] != nil); #expect(authorized["Authorization"] != nil)
+        await peer.inject(reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        #expect(try await peer.next(5).method == "ACK")
+        _ = try await nextCall(.active, events: &events)
+        await client.disconnect()
+    }
+
+    @Test func acceptedButInvalidHoldAnswerClosesTheRemoteDialog() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await peer.next(1); _ = try await nextCall(.active, events: &events)
+        let holding = Task { try await client.setHeld(true, callID: id) }
+        let reinvite = try await peer.next(2)
+        await peer.inject(reply(reinvite, status: 180))
+        try await Task.sleep(for: .milliseconds(5))
+        #expect(await client.calls.first?.phase == .active)
+        await peer.inject(reply(reinvite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002, payloadType: 109).encoded()))
+        #expect(try await peer.next(3).method == "ACK")
+        let bye = try await peer.next(4); #expect(bye.method == "BYE")
+        await peer.inject(reply(bye))
+        await #expect(throws: SIPKitError.self) { try await holding.value }
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func outgoingCallACKUsesRemoteTargetAndReversedRouteSet() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, status: 180))
+        #expect(try await nextCall(.ringing, events: &events).id == id)
+        let body = try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()
+        await peer.inject(reply(invite, body: body, extra: [.init("Record-Route", "<sip:proxy-one.example.com;lr>, <sip:proxy-two.example.com;lr>")]))
+        let ack = try await peer.next(1)
+        #expect(ack.method == "ACK"); #expect(ack.cseq?.number == invite.cseq?.number)
+        #expect(ack.values(for: "Route") == ["<sip:proxy-two.example.com;lr>", "<sip:proxy-one.example.com;lr>"])
+        #expect(try await nextCall(.active, events: &events).id == id)
+        let hangingUp = Task { try await client.hangUp(id) }
+        let bye = try await peer.next(2); #expect(bye.method == "BYE")
+        await peer.inject(reply(bye)); try await hangingUp.value
+        #expect(try await nextCall(.ended, events: &events).endReason == .local)
+        await client.disconnect()
+    }
+
+    @Test func cancellingBeforeProvisionalWaitsThenACKs487() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0); try await client.hangUp(id)
+        #expect(await peer.count == 1)
+        await peer.inject(reply(invite, status: 100))
+        let cancel = try await peer.next(1)
+        #expect(cancel.method == "CANCEL"); #expect(cancel["Via"] == invite["Via"])
+        #expect(cancel.cseq?.number == invite.cseq?.number)
+        await peer.inject(reply(cancel)); await peer.inject(reply(invite, status: 487))
+        #expect(try await peer.next(2).method == "ACK")
+        #expect(try await nextCall(.ended, events: &events).endReason == .cancelled)
+        await client.disconnect()
+    }
+
+    @Test func cancellingAfterRingingDoesNotWaitForAnotherProvisional() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0); await peer.inject(reply(invite, status: 180))
+        _ = try await nextCall(.ringing, events: &events); try await client.hangUp(id)
+        let cancel = try await peer.next(1); #expect(cancel.method == "CANCEL")
+        await peer.inject(reply(cancel)); await peer.inject(reply(invite, status: 487))
+        _ = try await nextCall(.ended, events: &events); await client.disconnect()
+    }
+
+    @Test func incomingCallWaitsForACKAndRemoteBYEIsIdempotent() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let invite = try incoming(); await peer.inject(invite)
+        #expect(try await peer.next(0).status == 100)
+        let call = try await nextCall(.incoming, events: &events)
+        await peer.inject(invite); #expect(try await peer.next(1).status == 100)
+        #expect(await client.calls.count == 1)
+        try await client.ring(call.id); #expect(try await peer.next(2).status == 180)
+        let answer = try OpusSDP.answer(to: SessionDescription(data: invite.body), address: "192.0.2.10", port: 40000)
+        try await client.answer(call.id, description: answer)
+        try await client.answer(call.id, description: answer)
+        let accepted = try await peer.next(3); #expect(accepted.status == 200)
+        _ = try await nextCall(.connecting, events: &events)
+        await peer.inject(try inDialog("ACK", invite: invite, to: accepted["To"]!, sequence: 42))
+        #expect(try await nextCall(.active, events: &events).id == call.id)
+        let bye = try inDialog("BYE", invite: invite, to: accepted["To"]!, sequence: 43)
+        await peer.inject(bye); #expect(try await peer.next(4).status == 200)
+        #expect(try await nextCall(.ended, events: &events).endReason == .remote)
+        await peer.inject(bye); #expect(try await peer.next(5).status == 200)
+        #expect(await client.calls.isEmpty); await client.disconnect()
+    }
+
+    @Test func answeredElsewhereCANCELClosesOnlyItsOwnDialog() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let invite = try incoming(); await peer.inject(invite); _ = try await peer.next(0)
+        let call = try await nextCall(.incoming, events: &events)
+        var cancel = invite; cancel.startLine = .request(method: "CANCEL", uri: try SIPURI("sip:100@example.com"))
+        cancel["CSeq"] = "42 CANCEL"; cancel["Reason"] = "SIP ;cause=200 ;text=\"Call completed elsewhere\""; cancel.body = Data()
+        await peer.inject(cancel)
+        #expect(try await peer.next(1).status == 200); #expect(try await peer.next(2).status == 487)
+        let ended = try await nextCall(.ended, events: &events)
+        #expect(ended.id == call.id); #expect(ended.endReason == .answeredElsewhere)
+        await #expect(throws: SIPKitError.self) { try await client.answer(call.id, description: OpusSDP.offer(address: "192.0.2.10", port: 40000)) }
+        await client.disconnect()
+    }
+
+    @Test func transactionTimeoutIsBounded() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(timeout: .milliseconds(30)), transportFactory: { peer })
+        await #expect(throws: SIPKitError.timedOut) { try await client.register() }
+        await client.disconnect()
+    }
+
+    @Test func unsupportedMediaDoesNotBecomeAnIncomingCall() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect(); var invite = try incoming()
+        invite.body = Data(String(decoding: invite.body, as: UTF8.self).replacingOccurrences(of: "opus/48000/2", with: "G729/8000").utf8)
+        await peer.inject(invite); #expect(try await peer.next(0).status == 488)
+        #expect(await client.calls.isEmpty); await client.disconnect()
+    }
+
+    @Test func cancelRacingWith200ACKsThenSendsBYE() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0); try await client.hangUp(id)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        #expect(try await peer.next(1).method == "ACK")
+        let bye = try await peer.next(2); #expect(bye.method == "BYE")
+        await peer.inject(reply(bye)); _ = try await nextCall(.ended, events: &events)
+        await client.disconnect()
+    }
+
+    @Test func localHoldOnlyChangesAfterSuccessfulNegotiation() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await peer.next(1); _ = try await nextCall(.active, events: &events)
+        let rejectedHold = Task { try await client.setHeld(true, callID: id) }
+        let firstHold = try await peer.next(2)
+        #expect(try OpusSDP.parameters(in: SessionDescription(data: firstHold.body)).direction == .sendonly)
+        await peer.inject(reply(firstHold, status: 488)); _ = try await peer.next(3)
+        await #expect(throws: SIPKitError.self) { try await rejectedHold.value }
+        #expect(await client.calls.first?.localHeld == false)
+        let acceptedHold = Task { try await client.setHeld(true, callID: id) }
+        let secondHold = try await peer.next(4)
+        let answer = try OpusSDP.answer(to: SessionDescription(data: secondHold.body), address: "192.0.2.20", port: 40002)
+        await peer.inject(reply(secondHold, body: try answer.encoded())); _ = try await peer.next(5)
+        try await acceptedHold.value; #expect(await client.calls.first?.localHeld == true)
+        await client.disconnect()
+    }
+
+    @Test func duplicateHangupsJoinOneAuthenticatedBYE() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await peer.next(1); _ = try await nextCall(.active, events: &events)
+        let first = Task { try await client.hangUp(id) }
+        let bye = try await peer.next(2)
+        let second = Task { try await client.hangUp(id) }
+        await peer.inject(reply(bye, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"example.com\",nonce=\"n\",qop=\"auth\"")]))
+        let retry = try await peer.next(3)
+        #expect(retry.method == "BYE"); #expect(retry["Proxy-Authorization"] != nil)
+        await peer.inject(reply(retry)); try await first.value; try await second.value
+        #expect(await peer.count == 4); await client.disconnect()
+    }
+
+    @Test func invalidAnswerIsACKedAndClosedInsteadOfLeavingPeerLive() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        _ = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002, payloadType: 109).encoded()))
+        #expect(try await peer.next(1).method == "ACK")
+        let bye = try await peer.next(2); #expect(bye.method == "BYE")
+        await peer.inject(reply(bye)); _ = try await nextCall(.failed, events: &events)
+        #expect(await client.calls.isEmpty); await client.disconnect()
+    }
+
+    @Test func confirmedDialogSurvivesTLSReplacementAndMediaRenegotiation() async throws {
+        let first = TestTransport(), second = TestTransport(info: .init(localAddress: "192.0.2.30", localPort: 50612))
+        let sequence = TestTransportSequence([first, second])
+        let client = try SIPClient(account: account(), transportFactory: { sequence.next() })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await first.next(0)
+        await first.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await first.next(1); let active = try await nextCall(.active, events: &events)
+        await first.failConnection(); #expect(try await nextCall(.recovering, events: &events).id == id)
+        let recovery = Task { try await client.reconnect() }
+        let registration = try await second.next(0); #expect(registration.method == "REGISTER")
+        await second.inject(reply(registration)); try await recovery.value
+        var local = try #require(await client.localDescription(id))
+        local.address = "192.0.2.30"; local.version += 1; local.media[0].port = 41000
+        let negotiation = Task { try await client.renegotiate(id, description: local) }
+        let reinvite = try await second.next(1)
+        #expect(reinvite["Call-ID"] == active.dialogID)
+        #expect(reinvite["From"] == invite["From"])
+        #expect(reinvite["To"]?.contains("peer-tag") == true)
+        let answer = try OpusSDP.answer(to: SessionDescription(data: reinvite.body), address: "192.0.2.20", port: 40002)
+        await second.inject(reply(reinvite, body: try answer.encoded())); _ = try await second.next(2)
+        try await negotiation.value
+        #expect(try await nextCall(.active, events: &events).id == id)
+        #expect(await client.calls.count == 1); await client.disconnect()
+    }
+
+    @Test func lateACKCannotReviveAnEndedIncomingCall() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let invite = try incoming(); await peer.inject(invite); _ = try await peer.next(0)
+        let call = try await nextCall(.incoming, events: &events)
+        let answer = try OpusSDP.answer(to: SessionDescription(data: invite.body), address: "192.0.2.10", port: 40000)
+        try await client.answer(call.id, description: answer); let accepted = try await peer.next(1)
+        let ending = Task { try await client.hangUp(call.id) }
+        let bye = try await peer.next(2); await peer.inject(reply(bye)); try await ending.value
+        _ = try await nextCall(.ended, events: &events)
+        await peer.inject(try inDialog("ACK", invite: invite, to: accepted["To"]!, sequence: 42))
+        await peer.inject(try inDialog("OPTIONS", invite: invite, to: accepted["To"]!, sequence: 44))
+        _ = try await peer.next(3); #expect(await client.calls.isEmpty); await client.disconnect()
+    }
+
+    @Test func earlyMediaStillAllowsCANCEL() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, status: 183, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        while let event = await events.next() { if case .remoteMedia(let callID, _) = event, callID == id { break } }
+        try await client.hangUp(id)
+        let cancel = try await peer.next(1); #expect(cancel.method == "CANCEL")
+        await peer.inject(reply(cancel)); await peer.inject(reply(invite, status: 487))
+        _ = try await nextCall(.ended, events: &events); await client.disconnect()
+    }
+}

@@ -1,0 +1,242 @@
+import Foundation
+import SIPKit
+
+public actor RTPAudioSession {
+    public nonisolated let localPort: UInt16
+    private var subscribers: [UUID: AsyncStream<[Float]>.Continuation] = [:]
+    private let socket: UDPSocket
+    private let controlSocket: UDPSocket
+    private var codec: RTPVoiceCodec
+    private let opusConfiguration: OpusConfiguration
+    private var codecConfiguration: OpusConfiguration
+    private var remote: AudioMediaParameters?
+    private var receiveTask: Task<Void, Never>?
+    private var playoutTask: Task<Void, Never>?
+    private var controlTask: Task<Void, Never>?
+    private var reportTask: Task<Void, Never>?
+    private var statistics = RTPReceptionStatistics()
+    private var sentPackets: UInt32 = 0, sentOctets: UInt32 = 0
+    private var lastSentTimestamp: UInt32 = 0
+    private var lastSentAt: TimeInterval = 0
+    private var lastSR: (ssrc: UInt32, middle: UInt32, arrivedAt: TimeInterval)?
+    private var remoteSSRC: UInt32?
+    private var candidateSource: (ssrc: UInt32, sequence: UInt16)?
+    private let cname = UUID().uuidString + "@sipkit.invalid"
+    private var stopped = false
+    private var starting = false
+    private var mediaGeneration = UUID()
+    private var jitter = RTPJitterBuffer()
+    private var decodedSamples: [Float] = []
+    private var sequence = UInt16.random(in: .min ... .max)
+    private var timestamp = UInt64(UInt32.random(in: .min ... .max))
+    private var ssrc = UInt32.random(in: 1 ... .max)
+    private var muted = false
+    private var held = false
+    private var nextMarker = true
+    private var dtmfActive = false
+    private var dtmfSequenceActive = false
+
+    public init(ipv6: Bool = true, configuration: OpusConfiguration = .init()) throws {
+        let sockets = try Self.makeSockets(ipv6: ipv6)
+        socket = sockets.0; controlSocket = sockets.1; localPort = sockets.0.localPort
+        opusConfiguration = configuration
+        codecConfiguration = configuration
+        codec = try RTPVoiceCodec(codec: .opus, configuration: configuration)
+    }
+    public func start(remote: AudioMediaParameters) async throws {
+        guard !stopped, !starting else { throw SIPKitError.invalidState("Media is stopped or negotiation is already in progress") }
+        starting = true; mediaGeneration = UUID(); defer { starting = false }
+        try await socket.connect(host: remote.address, port: remote.port)
+        guard !stopped else { throw CancellationError() }
+        try await controlSocket.connect(host: remote.address, port: remote.rtcpPort)
+        guard !stopped else { throw CancellationError() }
+        var configuration = opusConfiguration
+        configuration.bitrate = min(configuration.bitrate, Int32(remote.maximumAverageBitrate ?? Int(configuration.bitrate)))
+        configuration.inBandFEC = remote.inBandFEC
+        codecConfiguration = configuration
+        codec = try RTPVoiceCodec(codec: remote.codec, configuration: configuration)
+        if let previous = self.remote, previous.codec.clockRate != remote.codec.clockRate {
+            ssrc = UInt32.random(in: 1 ... .max); sequence = UInt16.random(in: .min ... .max)
+            timestamp = UInt64(UInt32.random(in: .min ... .max)); sentPackets = 0; sentOctets = 0
+        }
+        jitter = RTPJitterBuffer(clockRate: remote.codec.clockRate)
+        self.remote = remote; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true); nextMarker = true
+        statistics = RTPReceptionStatistics(clockRate: remote.codec.clockRate); lastSR = nil; remoteSSRC = nil; candidateSource = nil
+        if receiveTask == nil { receiveTask = Task { [weak self, socket] in
+            for await data in socket.datagrams { guard !Task.isCancelled else { break }; await self?.receive(data) }
+        } }
+        if playoutTask == nil { playoutTask = Task { [weak self] in
+            let clock = ContinuousClock(); var deadline = clock.now
+            while !Task.isCancelled {
+                deadline += .milliseconds(20)
+                do { try await clock.sleep(until: deadline) } catch { break }
+                if deadline.duration(to: clock.now) > .milliseconds(80) {
+                    deadline = clock.now
+                    await self?.resetPlayout()
+                }
+                await self?.playout()
+            }
+        } }
+        if controlTask == nil { controlTask = Task { [weak self, controlSocket] in
+            for await data in controlSocket.datagrams { guard !Task.isCancelled else { break }; await self?.receiveControl(data) }
+        } }
+        if reportTask == nil { reportTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(Double.random(in: 2.5...7.5))) } catch { return }
+                await self?.sendControl()
+            }
+        } }
+    }
+    public func audioFrames() -> AsyncStream<[Float]> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingNewest(8))
+        if stopped { continuation.finish(); return stream }
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeSubscriber(id) } }
+        return stream
+    }
+    private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
+    private func publish(_ frame: [Float]) { for subscriber in subscribers.values { subscriber.yield(frame) } }
+    public func setMuted(_ value: Bool) { muted = value }
+    public func setHeld(_ value: Bool) { held = value; nextMarker = true; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
+    public func send(samples: [Float]) async throws {
+        guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
+        guard !starting else { return }
+        guard !held, remote.direction == .sendrecv || remote.direction == .recvonly else { return }
+        guard samples.count == 960 else { throw OpusError.invalidFrameSize(samples.count) }
+        let payload = try codec.encode(muted ? [Float](repeating: 0, count: 960) : samples)
+        let packet = RTPPacket(payloadType: remote.payloadType, marker: nextMarker, sequenceNumber: sequence,
+            timestamp: UInt32(truncatingIfNeeded: timestamp), ssrc: ssrc, payload: payload)
+        sequence &+= 1; timestamp &+= UInt64(remote.codec.clockRate / 50); nextMarker = false
+        try await socket.send(packet.encoded())
+        sentPackets &+= 1; sentOctets &+= UInt32(payload.count)
+        lastSentTimestamp = packet.timestamp; lastSentAt = ProcessInfo.processInfo.systemUptime
+    }
+    public func sendDTMF(_ digit: Character, durationMilliseconds: Int = 160) async throws {
+        guard !dtmfSequenceActive else { throw SIPKitError.invalidState("A DTMF sequence is in progress") }
+        try await performDTMF(digit, durationMilliseconds: durationMilliseconds)
+    }
+    /// The VIP VoIP PBX uses feature codes (#1, #2, *1), not SIP REFER.
+    public func sendDTMFSequence(_ text: String) async throws {
+        let digits = text.filter { !$0.isWhitespace }
+        guard !dtmfSequenceActive, !dtmfActive, !digits.isEmpty, digits.count <= 256,
+              digits.allSatisfy({ "0123456789*#ABCD".contains($0) }) else { throw SIPKitError.invalidState("Invalid or overlapping DTMF sequence") }
+        dtmfSequenceActive = true; defer { dtmfSequenceActive = false }
+        for digit in digits {
+            try await performDTMF(digit, durationMilliseconds: 160)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+    private func performDTMF(_ digit: Character, durationMilliseconds: Int) async throws {
+        guard let remote, let payload = remote.telephoneEventPayloadType, !dtmfActive,
+              (40...1000).contains(durationMilliseconds), !held else { throw SIPKitError.invalidState("DTMF is unavailable") }
+        dtmfActive = true
+        defer { dtmfActive = false }
+        let generation = mediaGeneration
+        // Telephone events share the RTP sequence space. Audio continues with its own timestamp clock.
+        let eventTimestamp = UInt32(truncatingIfNeeded: (timestamp * UInt64(remote.telephoneEventClock)) / UInt64(remote.codec.clockRate))
+        let steps = (durationMilliseconds + 19) / 20
+        for index in 1...steps {
+            try Task.checkCancellation()
+            guard !stopped, mediaGeneration == generation else { throw CancellationError() }
+            let duration = UInt16(min(65_535, index * 20 * Int(remote.telephoneEventClock) / 1000))
+            let event = try TelephoneEvent(digit: digit, ended: index == steps, duration: duration)
+            let packet = RTPPacket(payloadType: payload, marker: index == 1, sequenceNumber: sequence,
+                                   timestamp: eventTimestamp, ssrc: ssrc, payload: event.encoded)
+            sequence &+= 1; try await socket.send(packet.encoded())
+            if index < steps { try await Task.sleep(for: .milliseconds(20)) }
+            else {
+                for _ in 0..<2 {
+                    try await Task.sleep(for: .milliseconds(20))
+                    guard !stopped, mediaGeneration == generation else { throw CancellationError() }
+                    var repeatPacket = packet; repeatPacket.marker = false; repeatPacket.sequenceNumber = sequence
+                    sequence &+= 1; try await socket.send(repeatPacket.encoded())
+                }
+            }
+        }
+    }
+    public func stop() async {
+        guard !stopped else { return }
+        stopped = true; mediaGeneration = UUID()
+        receiveTask?.cancel(); receiveTask = nil; playoutTask?.cancel(); playoutTask = nil
+        controlTask?.cancel(); controlTask = nil; reportTask?.cancel(); reportTask = nil
+        await sendControl(bye: true)
+        controlSocket.close()
+        socket.close(); for subscriber in subscribers.values { subscriber.finish() }; subscribers.removeAll()
+        remote = nil; jitter.reset()
+    }
+    private func receive(_ data: Data) {
+        guard let remote, let packet = try? RTPPacket(data: data), packet.payloadType == remote.payloadType else { return }
+        guard let samples = try? codec.packetSamples(packet.payload) else { return }
+        if let remoteSSRC, remoteSSRC != packet.ssrc {
+            guard let candidate = candidateSource, candidate.ssrc == packet.ssrc,
+                  candidate.sequence &+ 1 == packet.sequenceNumber else {
+                candidateSource = (packet.ssrc, packet.sequenceNumber); return
+            }
+            // A PBX may replace its media source during a transfer without changing
+            // the SDP endpoint. Require two consecutive packets before switching.
+            guard let replacement = try? RTPVoiceCodec(codec: remote.codec, configuration: codecConfiguration) else { return }
+            codec = replacement; resetPlayout(); statistics = RTPReceptionStatistics(clockRate: remote.codec.clockRate); lastSR = nil
+        }
+        remoteSSRC = packet.ssrc; candidateSource = nil
+        statistics.receive(packet, arrival: ProcessInfo.processInfo.systemUptime)
+        jitter.insert(packet, frameSamples: samples)
+    }
+    private func resetPlayout() { jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
+    private func playout() {
+        guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly else { return }
+        do {
+            for _ in 0..<8 where decodedSamples.count < 960 {
+                switch jitter.pop() {
+                case .waiting: return
+                case .packet(let packet): decodedSamples += try codec.decode(packet.payload, frameSamples: jitter.lastFrameSamples)
+                case .lost:
+                    if let next = jitter.nextPacket {
+                        decodedSamples += try codec.decode(next.payload, frameSamples: jitter.lastFrameSamples, fec: true)
+                    } else { decodedSamples += try codec.decode(nil, frameSamples: jitter.lastFrameSamples) }
+                }
+            }
+            if decodedSamples.count >= 960 { publish(Array(decodedSamples.prefix(960))); decodedSamples.removeFirst(960) }
+        } catch { publish((try? codec.decode(nil, frameSamples: jitter.lastFrameSamples)) ?? [Float](repeating: 0, count: 960)) }
+    }
+    private func receiveControl(_ data: Data) {
+        guard let packets = try? RTCPPacket.parseCompound(data) else { return }
+        for packet in packets {
+            if case .senderReport(let source, let ntp, _, _, _, _) = packet {
+                lastSR = (source, UInt32(truncatingIfNeeded: ntp >> 16), ProcessInfo.processInfo.systemUptime)
+            }
+        }
+    }
+    private func sendControl(bye: Bool = false) async {
+        guard remote != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let applicable = lastSR.flatMap { statistics.ssrc == $0.ssrc ? $0 : nil }
+        let delay = applicable.map { UInt32(clamping: Int64(max(0, now - $0.arrivedAt) * 65_536)) } ?? 0
+        let reports = statistics.report(lastSR: applicable?.middle ?? 0, delay: delay).map { [$0] } ?? []
+        let report: RTCPPacket
+        if sentPackets > 0 {
+            let projected = lastSentTimestamp &+ UInt32(truncatingIfNeeded: UInt64(max(0, now - lastSentAt) * Double(remote?.codec.clockRate ?? 48_000)))
+            report = .senderReport(ssrc: ssrc, ntp: RTCPPacket.ntpTimestamp(Date()), rtpTimestamp: projected,
+                                   packetCount: sentPackets, octetCount: sentOctets, reports: reports)
+        } else { report = .receiverReport(ssrc: ssrc, reports: reports) }
+        var packets = [report, .sourceDescription(ssrc: ssrc, cname: cname)]
+        if bye { packets.append(.bye(sources: [ssrc])) }
+        if let encoded = try? packets.reduce(into: Data(), { $0.append(try $1.encoded()) }) { try? await controlSocket.send(encoded) }
+    }
+    private static func makeSockets(ipv6: Bool) throws -> (UDPSocket, UDPSocket) {
+        for _ in 0..<32 {
+            let rtp = try UDPSocket(ipv6: ipv6)
+            guard rtp.localPort % 2 == 0, rtp.localPort < 65535 else { rtp.close(); continue }
+            do { return (rtp, try UDPSocket(port: rtp.localPort + 1, ipv6: ipv6)) }
+            catch { rtp.close() }
+        }
+        throw RTPError.socketPairUnavailable
+    }
+    deinit {
+        receiveTask?.cancel(); playoutTask?.cancel(); controlTask?.cancel(); reportTask?.cancel()
+        socket.close(); controlSocket.close(); for subscriber in subscribers.values { subscriber.finish() }
+    }
+}
+
+/// Compatibility name retained for existing Opus-only integrations.
+public typealias OpusRTPSession = RTPAudioSession

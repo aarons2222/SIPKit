@@ -1,0 +1,295 @@
+import Foundation
+
+public enum MediaDirection: String, Sendable, CaseIterable {
+    case sendrecv, sendonly, recvonly, inactive
+    public var answerDirection: Self {
+        switch self { case .sendrecv: .sendrecv; case .sendonly: .recvonly; case .recvonly: .sendonly; case .inactive: .inactive }
+    }
+}
+
+public struct SDPMedia: Equatable, Sendable {
+    public var kind: String
+    public var port: UInt16
+    public var transport: String
+    public var formats: [String]
+    public var connectionAddress: String?
+    public var attributes: [String]
+    public init(kind: String, port: UInt16, transport: String = "RTP/AVP", formats: [String],
+                connectionAddress: String? = nil, attributes: [String] = []) {
+        self.kind = kind; self.port = port; self.transport = transport; self.formats = formats
+        self.connectionAddress = connectionAddress; self.attributes = attributes
+    }
+    public func values(_ name: String) -> [String] {
+        attributes.compactMap { value in
+            if value == name { return "" }
+            return value.hasPrefix(name + ":") ? String(value.dropFirst(name.count + 1)) : nil
+        }
+    }
+    public var direction: MediaDirection? { attributes.compactMap(MediaDirection.init(rawValue:)).last }
+}
+
+public struct SessionDescription: Equatable, Sendable {
+    public var sessionID: UInt64
+    public var version: UInt64
+    public var address: String
+    public var attributes: [String]
+    public var media: [SDPMedia]
+    public init(sessionID: UInt64 = UInt64.random(in: 1...UInt64(Int64.max)), version: UInt64 = 1,
+                address: String, attributes: [String] = [], media: [SDPMedia]) {
+        self.sessionID = sessionID; self.version = version; self.address = address
+        self.attributes = attributes; self.media = media
+    }
+    public init(data: Data) throws {
+        guard data.count <= 65_536, let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+            throw SIPKitError.invalidSDP("Invalid encoding or size")
+        }
+        var sessionID: UInt64?, version: UInt64?, address: String?, originAddress: String?
+        var attributes: [String] = [], media: [SDPMedia] = []
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n")
+        guard lines.first == "v=0", lines.contains(where: { $0.hasPrefix("s=") }),
+              lines.contains(where: { $0.hasPrefix("t=") }) else { throw SIPKitError.invalidSDP("Missing session fields") }
+        for line in lines {
+            guard line.count >= 2, line[line.index(after: line.startIndex)] == "=" else { throw SIPKitError.invalidSDP("Invalid field") }
+            let value = String(line.dropFirst(2))
+            switch line.prefix(2) {
+            case "o=":
+                let fields = value.split(separator: " ")
+                guard fields.count == 6, let id = UInt64(fields[1]), let ver = UInt64(fields[2]), fields[3] == "IN",
+                      ["IP4", "IP6"].contains(fields[4]) else { throw SIPKitError.invalidSDP("Invalid origin") }
+                sessionID = id; version = ver; originAddress = String(fields[5])
+            case "c=":
+                let fields = value.split(separator: " ")
+                guard fields.count == 3, fields[0] == "IN", ["IP4", "IP6"].contains(fields[1]),
+                      !fields[2].contains("/") else { throw SIPKitError.invalidSDP("Only unicast IP media is supported") }
+                if media.isEmpty { address = String(fields[2]) } else { media[media.count - 1].connectionAddress = String(fields[2]) }
+            case "m=":
+                let fields = value.split(separator: " ")
+                guard fields.count >= 4, let port = UInt16(fields[1]), media.count < 16 else { throw SIPKitError.invalidSDP("Invalid media line") }
+                media.append(SDPMedia(kind: String(fields[0]), port: port, transport: String(fields[2]), formats: fields.dropFirst(3).map(String.init)))
+            case "a=":
+                if media.isEmpty { attributes.append(value) } else { media[media.count - 1].attributes.append(value) }
+            default: break
+            }
+        }
+        guard let sessionID, let version, let connection = address ?? originAddress, !media.isEmpty else {
+            throw SIPKitError.invalidSDP("Missing origin or media")
+        }
+        self.init(sessionID: sessionID, version: version, address: connection, attributes: attributes, media: media)
+    }
+
+    public func encoded() throws -> Data {
+        func valid(_ field: String) -> Bool { !field.isEmpty && !SIPMessage.containsLineBreakOrNull(field) }
+        guard valid(address), !address.contains(" "), !media.isEmpty else { throw SIPKitError.invalidSDP("Invalid connection") }
+        let family = address.contains(":") ? "IP6" : "IP4"
+        var lines = ["v=0", "o=- \(sessionID) \(version) IN \(family) \(address)", "s=SIPKit", "c=IN \(family) \(address)", "t=0 0"]
+        for attribute in attributes { guard valid(attribute) else { throw SIPKitError.invalidSDP("Invalid attribute") }; lines.append("a=" + attribute) }
+        for item in media {
+            guard valid(item.kind), valid(item.transport), !item.formats.isEmpty,
+                  item.formats.allSatisfy({ valid($0) && !$0.contains(" ") }) else { throw SIPKitError.invalidSDP("Invalid media") }
+            lines.append("m=\(item.kind) \(item.port) \(item.transport) \(item.formats.joined(separator: " "))")
+            if let address = item.connectionAddress {
+                guard valid(address), !address.contains(" ") else { throw SIPKitError.invalidSDP("Invalid media address") }
+                lines.append("c=IN \(address.contains(":") ? "IP6" : "IP4") \(address)")
+            }
+            for attribute in item.attributes { guard valid(attribute) else { throw SIPKitError.invalidSDP("Invalid attribute") }; lines.append("a=" + attribute) }
+        }
+        return Data((lines.joined(separator: "\r\n") + "\r\n").utf8)
+    }
+    public func withDirection(_ direction: MediaDirection) -> Self {
+        var copy = self; copy.version &+= 1
+        copy.attributes.removeAll { MediaDirection(rawValue: $0) != nil }
+        for index in copy.media.indices where copy.media[index].kind == "audio" && copy.media[index].port != 0 {
+            copy.media[index].attributes.removeAll { MediaDirection(rawValue: $0) != nil }
+            copy.media[index].attributes.append(direction.rawValue)
+        }
+        return copy
+    }
+}
+
+/// Audio formats supported by the media engine, in the default preference order.
+public enum AudioCodec: String, CaseIterable, Sendable, Hashable, Codable {
+    case opus, pcmu, pcma
+    public static let preferred: [Self] = [.opus, .pcmu, .pcma]
+    public var rtpName: String { switch self { case .opus: "opus"; case .pcmu: "PCMU"; case .pcma: "PCMA" } }
+    public var clockRate: UInt32 { self == .opus ? 48_000 : 8_000 }
+    public var payloadType: UInt8 { switch self { case .opus: 111; case .pcmu: 0; case .pcma: 8 } }
+    public var rtpMapping: String { self == .opus ? "opus/48000/2" : "\(rtpName)/8000" }
+}
+
+public struct AudioMediaParameters: Equatable, Sendable {
+    public let codec: AudioCodec
+    public let mediaIndex: Int
+    public let address: String
+    public let port: UInt16
+    public let rtcpPort: UInt16
+    public let payloadType: UInt8
+    public let telephoneEventPayloadType: UInt8?
+    public let telephoneEventClock: UInt32
+    public let direction: MediaDirection
+    public let maximumAverageBitrate: Int?
+    public let inBandFEC: Bool
+}
+public typealias OpusMediaParameters = AudioMediaParameters
+
+/// SDP negotiation for Opus and the G.711 PCMU/PCMA RTP audio formats.
+public enum AudioSDP {
+    public static func offer(address: String, port: UInt16, codecs: [AudioCodec] = AudioCodec.preferred,
+                             opusPayloadType: UInt8 = 111, telephoneEventPayloadType: UInt8 = 101) throws -> SessionDescription {
+        guard !codecs.isEmpty, Set(codecs).count == codecs.count,
+              (96...127).contains(opusPayloadType), (96...127).contains(telephoneEventPayloadType),
+              opusPayloadType != telephoneEventPayloadType, port > 0, port < 65535 else {
+            throw SIPKitError.invalidSDP("Invalid local RTP parameters")
+        }
+        let clock = codecs[0].clockRate
+        var formats: [String] = [], attributes: [String] = []
+        for codec in codecs {
+            let payload = codec == .opus ? opusPayloadType : codec.payloadType
+            formats.append(String(payload)); attributes.append("rtpmap:\(payload) \(codec.rtpMapping)")
+            if codec == .opus { attributes.append("fmtp:\(payload) minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0") }
+        }
+        formats.append(String(telephoneEventPayloadType))
+        attributes += ["rtpmap:\(telephoneEventPayloadType) telephone-event/\(clock)", "fmtp:\(telephoneEventPayloadType) 0-16"]
+        if codecs.contains(where: { $0.clockRate != clock }),
+           let alternate = (UInt8(96)...127).reversed().first(where: { !formats.contains(String($0)) }) {
+            formats.append(String(alternate))
+            attributes += ["rtpmap:\(alternate) telephone-event/8000", "fmtp:\(alternate) 0-16"]
+            if clock == 8_000 { attributes[attributes.count - 2] = "rtpmap:\(alternate) telephone-event/48000" }
+        }
+        attributes += ["ptime:20", "maxptime:20", "rtcp:\(UInt32(port) + 1)", "sendrecv"]
+        return SessionDescription(address: address, media: [.init(kind: "audio", port: port, formats: formats, attributes: attributes)])
+    }
+
+    public static func parameters(in description: SessionDescription,
+                                  codecs: [AudioCodec] = AudioCodec.preferred) throws -> AudioMediaParameters {
+        for (index, item) in description.media.enumerated() where item.kind == "audio" && item.port != 0 {
+            guard item.transport == "RTP/AVP" else { throw SIPKitError.invalidSDP("Media transport \(item.transport) is not implemented") }
+            let allAttributes = item.attributes + description.attributes
+            guard !allAttributes.contains(where: { $0.hasPrefix("crypto:") || $0.hasPrefix("fingerprint:") }) else {
+                throw SIPKitError.invalidSDP("Encrypted RTP is not implemented")
+            }
+            guard !allAttributes.contains(where: { $0.hasPrefix("ice-ufrag:") || $0.hasPrefix("candidate:") }) else {
+                throw SIPKitError.invalidSDP("ICE is not implemented")
+            }
+            if let maximum = item.values("maxptime").first.flatMap(Double.init), maximum < 20 {
+                throw SIPKitError.invalidSDP("This engine sends 20 ms audio packets")
+            }
+            var mappings: [UInt8: String] = [:]
+            for mapping in item.values("rtpmap") {
+                let parts = mapping.split(whereSeparator: \.isWhitespace)
+                guard parts.count == 2, let payload = UInt8(parts[0]), payload <= 127,
+                      item.formats.contains(String(payload)) else { continue }
+                let encoding = parts[1].lowercased()
+                if payload == 0, !["pcmu/8000", "pcmu/8000/1"].contains(encoding) { throw SIPKitError.invalidSDP("Invalid static PCMU mapping") }
+                if payload == 8, !["pcma/8000", "pcma/8000/1"].contains(encoding) { throw SIPKitError.invalidSDP("Invalid static PCMA mapping") }
+                guard mappings[payload] == nil || mappings[payload] == encoding else { throw SIPKitError.invalidSDP("Conflicting RTP mappings") }
+                mappings[payload] = encoding
+            }
+            // RFC 3551 assigns static G.711 mappings even when rtpmap is omitted.
+            if item.formats.contains("0"), mappings[0] == nil { mappings[0] = "pcmu/8000" }
+            if item.formats.contains("8"), mappings[8] == nil { mappings[8] = "pcma/8000" }
+            var selected: (AudioCodec, UInt8)?
+            for codec in codecs {
+                if let payload = item.formats.compactMap(UInt8.init).first(where: {
+                    if codec == .opus, !(96...127).contains($0) { return false }
+                    let mapping = mappings[$0]
+                    return mapping == codec.rtpMapping.lowercased() || (codec != .opus && mapping == codec.rtpMapping.lowercased() + "/1")
+                }) { selected = (codec, payload); break }
+            }
+            guard let (codec, payload) = selected else { continue }
+            let eventMappings = item.formats.compactMap(UInt8.init).compactMap { event -> (UInt8, UInt32)? in
+                guard let mapping = mappings[event] else { return nil }
+                let parts = mapping.split(separator: "/")
+                guard parts.count >= 2, parts[0] == "telephone-event", let clock = UInt32(parts[1]),
+                      [8_000, 48_000].contains(clock) else { return nil }
+                return (event, clock)
+            }
+            let event = eventMappings.first(where: { $0.1 == codec.clockRate }) ?? eventMappings.first
+            let fmtp = item.values("fmtp").first { $0.split(separator: " ", maxSplits: 1).first == Substring(String(payload)) }
+            var settings: [String: String] = [:]
+            for value in (fmtp?.split(separator: " ", maxSplits: 1).dropFirst().first ?? "").split(separator: ";") {
+                let parts = value.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 { settings[parts[0].trimmingCharacters(in: .whitespaces)] = parts[1].trimmingCharacters(in: .whitespaces) }
+            }
+            let bitrate = settings["maxaveragebitrate"].flatMap(Int.init)
+            if let bitrate, !(6_000...510_000).contains(bitrate) { throw SIPKitError.invalidSDP("Invalid Opus maximum bitrate") }
+            let rtcpText = item.values("rtcp").first?.split(separator: " ").first.map(String.init)
+            guard let rtcpPort = rtcpText.flatMap(UInt16.init) ?? (item.port < 65535 ? item.port + 1 : nil), rtcpPort > 0 else {
+                throw SIPKitError.invalidSDP("Invalid RTCP port")
+            }
+            let address = item.connectionAddress ?? description.address
+            let inherited = description.attributes.compactMap(MediaDirection.init(rawValue:)).last ?? .sendrecv
+            let direction = ["0.0.0.0", "::"].contains(address) ? MediaDirection.inactive : item.direction ?? inherited
+            return .init(codec: codec, mediaIndex: index, address: address, port: item.port, rtcpPort: rtcpPort,
+                         payloadType: payload, telephoneEventPayloadType: event?.0, telephoneEventClock: event?.1 ?? codec.clockRate,
+                         direction: direction, maximumAverageBitrate: bitrate, inBandFEC: settings["useinbandfec"] == "1")
+        }
+        throw SIPKitError.noCompatibleCodec
+    }
+
+    public static func answer(to offer: SessionDescription, address: String, port: UInt16,
+                              sessionID: UInt64 = UInt64.random(in: 1...UInt64(Int64.max)), version: UInt64 = 1,
+                              codecs: [AudioCodec] = AudioCodec.preferred) throws -> SessionDescription {
+        let selected = try parameters(in: offer, codecs: codecs)
+        guard port > 0, port < 65535 else { throw SIPKitError.invalidSDP("Invalid local RTP port") }
+        var formats = [String(selected.payloadType)]
+        var attributes = ["rtpmap:\(selected.payloadType) \(selected.codec.rtpMapping)"]
+        if selected.codec == .opus { attributes.append("fmtp:\(selected.payloadType) minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0") }
+        if let event = selected.telephoneEventPayloadType {
+            formats.append(String(event))
+            attributes += ["rtpmap:\(event) telephone-event/\(selected.telephoneEventClock)", "fmtp:\(event) 0-16"]
+        }
+        attributes += ["ptime:20", "maxptime:20", "rtcp:\(UInt32(port) + 1)", selected.direction.answerDirection.rawValue]
+        let media = offer.media.enumerated().map { index, offered in
+            index == selected.mediaIndex ? SDPMedia(kind: "audio", port: port, formats: formats, attributes: attributes)
+                : SDPMedia(kind: offered.kind, port: 0, transport: offered.transport, formats: offered.formats)
+        }
+        return SessionDescription(sessionID: sessionID, version: version, address: address, media: media)
+    }
+
+    public static func validateAnswer(_ answer: SessionDescription, to offer: SessionDescription,
+                                      codecs: [AudioCodec] = AudioCodec.preferred) throws -> AudioMediaParameters {
+        guard answer.media.count == offer.media.count else { throw SIPKitError.invalidSDP("Answer changed the media count") }
+        for (accepted, offered) in zip(answer.media, offer.media) {
+            guard accepted.kind == offered.kind, accepted.transport == offered.transport,
+                  accepted.formats.allSatisfy({ offered.formats.contains($0) }) else { throw SIPKitError.invalidSDP("Answer changed the offered media") }
+        }
+        let accepted = try parameters(in: answer, codecs: codecs)
+        let offered = try parameters(in: offer, codecs: [accepted.codec])
+        guard accepted.mediaIndex == offered.mediaIndex, accepted.payloadType == offered.payloadType else {
+            throw SIPKitError.invalidSDP("Answer changed the codec mapping")
+        }
+        if let event = accepted.telephoneEventPayloadType {
+            guard offer.media[offered.mediaIndex].values("rtpmap").contains(where: {
+                $0.lowercased() == "\(event) telephone-event/\(accepted.telephoneEventClock)"
+            }) else { throw SIPKitError.invalidSDP("Answer changed the telephone-event mapping") }
+        }
+        let compatible: Bool
+        switch offered.direction {
+        case .sendrecv: compatible = true
+        case .sendonly: compatible = [.recvonly, .inactive].contains(accepted.direction)
+        case .recvonly: compatible = [.sendonly, .inactive].contains(accepted.direction)
+        case .inactive: compatible = accepted.direction == .inactive
+        }
+        guard compatible else { throw SIPKitError.invalidSDP("Incompatible answer direction") }
+        return accepted
+    }
+}
+
+/// Convenience API for callers that explicitly require Opus only.
+public enum OpusSDP {
+    public static func offer(address: String, port: UInt16, payloadType: UInt8 = 111,
+                             telephoneEventPayloadType: UInt8 = 101) throws -> SessionDescription {
+        try AudioSDP.offer(address: address, port: port, codecs: [.opus], opusPayloadType: payloadType,
+                           telephoneEventPayloadType: telephoneEventPayloadType)
+    }
+    public static func parameters(in description: SessionDescription) throws -> OpusMediaParameters {
+        try AudioSDP.parameters(in: description, codecs: [.opus])
+    }
+    public static func answer(to offer: SessionDescription, address: String, port: UInt16,
+                              sessionID: UInt64 = UInt64.random(in: 1...UInt64(Int64.max)), version: UInt64 = 1) throws -> SessionDescription {
+        try AudioSDP.answer(to: offer, address: address, port: port, sessionID: sessionID, version: version, codecs: [.opus])
+    }
+    public static func validateAnswer(_ answer: SessionDescription, to offer: SessionDescription) throws -> OpusMediaParameters {
+        try AudioSDP.validateAnswer(answer, to: offer, codecs: [.opus])
+    }
+}

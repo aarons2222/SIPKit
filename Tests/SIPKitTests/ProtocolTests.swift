@@ -1,0 +1,70 @@
+import Foundation
+import Testing
+@testable import SIPKit
+
+@Test func uriHandlesIPv6AndParameters() throws {
+    let uri = try SIPURI("sips:100@[2001:db8::1]:5061;transport=tls")
+    #expect(uri.host == "2001:db8::1"); #expect(uri.port == 5061); #expect(uri.user == "100"); #expect(uri.isSecure)
+}
+@Test(arguments: ["", "sip:", "sip:?x", "sip:;transport=tls", "http://host", "sip:user@", "sip:host:0", "sip:host:70000", "sip:host\r\nInjected:x", "sip:[::1"])
+func rejectsInvalidURI(_ value: String) { #expect(throws: SIPKitError.self) { try SIPURI(value) } }
+
+@Test func streamHandlesFragmentationCoalescingAndUTF8Body() throws {
+    var message = SIPMessage(.request(method: "MESSAGE", uri: try SIPURI("sip:100@example.com")), headers: [.init("From", "<sip:200@example.com>")])
+    message.body = Data("héllo 📞".utf8)
+    let encoded = try message.encoded(); var decoder = SIPStreamDecoder(); var results: [SIPMessage] = []
+    for byte in encoded { results += try decoder.append(Data([byte])) }
+    #expect(results.count == 1); #expect(results[0].body == message.body)
+    results = try decoder.append(Data([13, 10, 13, 10]) + encoded + encoded)
+    #expect(results.count == 2)
+}
+@Test func streamRejectsDuplicateLengthAndHeaderInjection() throws {
+    var decoder = SIPStreamDecoder()
+    #expect(throws: SIPKitError.self) { try decoder.append(Data("SIP/2.0 200 OK\r\nContent-Length: 0\r\nl: 1\r\n\r\n".utf8)) }
+    let message = SIPMessage(.response(status: 200, reason: "OK"), headers: [.init("From", "a\r\nX: b")])
+    #expect(throws: SIPKitError.self) { try message.encoded() }
+}
+@Test func compactHeadersAndFoldingAreParsed() throws {
+    var decoder = SIPStreamDecoder()
+    let messages = try decoder.append(Data("SIP/2.0 200 OK\r\ni: abc\r\nf: Alice\r\n <sip:a@example.com>\r\nl: 0\r\n\r\n".utf8))
+    #expect(messages[0]["Call-ID"] == "abc"); #expect(messages[0]["From"] == "Alice <sip:a@example.com>")
+}
+@Test func oversizedHeaderIsBounded() {
+    var decoder = SIPStreamDecoder()
+    #expect(throws: SIPKitError.self) { try decoder.append(Data(repeating: 65, count: 65_537)) }
+}
+@Test(arguments: [("MD5", "a0604f6e7705ede15c8db4e17bc82f36"),
+                  ("SHA-256", "746648944e0a4aa7faa4dc58e79f76f4a1327f111ffb5ebe044a2a6b5a2ebcd3")])
+func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) throws {
+    let challenge = try DigestChallenge("Digest realm=\"biloxi.com\", qop=\"auth,auth-int\", nonce=\"abc123\", algorithm=\(algorithm)")
+    let authorization = try challenge.authorization(username: "bob", password: "secret", method: "REGISTER", uri: SIPURI("sip:biloxi.com"), cnonce: "clientnonce")
+    #expect(authorization.contains("qop=auth")); #expect(authorization.contains("nc=00000001"))
+    #expect(authorization.contains("response=\"\(expected)\""))
+}
+@Test func digestRejectsUnsupportedQopAndParsesQuotedCommas() throws {
+    let challenge = try DigestChallenge("Digest realm=\"a,b\",nonce=\"n\",qop=\"auth-int\"")
+    #expect(challenge.realm == "a,b")
+    #expect(throws: SIPKitError.self) { try challenge.authorization(username: "u", password: "p", method: "REGISTER", uri: SIPURI("sip:example.com")) }
+}
+@Test func opusOfferIsValidForMonoAndRoundTrips() throws {
+    let offer = try OpusSDP.offer(address: "192.0.2.10", port: 40000)
+    let encoded = try offer.encoded(); let parsed = try SessionDescription(data: encoded)
+    #expect(parsed == offer)
+    #expect(String(decoding: encoded, as: UTF8.self).contains("opus/48000/2"))
+    let parameters = try OpusSDP.parameters(in: parsed)
+    #expect(parameters.payloadType == 111); #expect(parameters.inBandFEC)
+}
+@Test func opusAnswerKeepsPayloadNumbersRejectsVideoAndReversesHold() throws {
+    var offer = try OpusSDP.offer(address: "192.0.2.10", port: 40000, payloadType: 109)
+    offer = offer.withDirection(.sendonly)
+    offer.media.insert(SDPMedia(kind: "video", port: 40002, formats: ["96"], attributes: ["rtpmap:96 H264/90000"]), at: 0)
+    let answer = try OpusSDP.answer(to: offer, address: "192.0.2.20", port: 41000)
+    #expect(answer.media[0].port == 0); #expect(answer.media[1].port == 41000)
+    #expect(try OpusSDP.parameters(in: answer).payloadType == 109)
+    #expect(try OpusSDP.parameters(in: answer).direction == .recvonly)
+}
+@Test func secureRTPIsRejectedInsteadOfDowngraded() throws {
+    var offer = try OpusSDP.offer(address: "192.0.2.10", port: 40000)
+    offer.media[0].transport = "RTP/SAVP"
+    #expect(throws: SIPKitError.self) { try OpusSDP.parameters(in: offer) }
+}

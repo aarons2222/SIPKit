@@ -1,0 +1,176 @@
+import Foundation
+import Testing
+import SIPKit
+@testable import SIPKitMedia
+
+@Test func opusActuallyEncodesAndDecodesVoice() throws {
+    let codec = try OpusVoiceCodec()
+    #expect(OpusVoiceCodec.version.contains("1.6.1"))
+    let samples = (0..<960).map { Float(sin(Double($0) * 2 * .pi * 440 / 48_000) * 0.25) }
+    var energy: Float = 0
+    for _ in 0..<6 {
+        let packet = try codec.encode(samples)
+        #expect(!packet.isEmpty && packet.count <= 1275)
+        let decoded = try codec.decode(packet)
+        #expect(decoded.count == 960); #expect(decoded.allSatisfy { $0.isFinite })
+        energy += decoded.reduce(0) { $0 + $1 * $1 }
+    }
+    #expect(energy > 1)
+    let concealment = try codec.decode(nil)
+    #expect(concealment.count == 960); #expect(concealment.allSatisfy { $0.isFinite })
+}
+@Test func opusRejectsInvalidFramesAndConfiguration() throws {
+    let codec = try OpusVoiceCodec()
+    #expect(throws: OpusError.self) { try codec.encode([1, 2]) }
+    #expect(throws: OpusError.self) { try codec.decode(Data()) }
+    var invalid = OpusConfiguration(); invalid.bitrate = 1
+    #expect(throws: OpusError.self) { try OpusVoiceCodec(configuration: invalid) }
+}
+@Test func RTPRoundTripsWithCSRCAndWraparound() throws {
+    let packet = RTPPacket(payloadType: 111, marker: true, sequenceNumber: 65535, timestamp: .max, ssrc: 42, csrc: [1, 2], payload: Data([1, 2, 3]))
+    #expect(try RTPPacket(data: packet.encoded()) == packet)
+}
+@Test func RTPParsesExtensionAndPadding() throws {
+    let data = Data([0xb0, 111, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0xbe, 0xde, 0, 1, 0, 0, 0, 0, 9, 0, 0, 3])
+    #expect(try RTPPacket(data: data).payload == Data([9]))
+}
+@Test(arguments: [Data(), Data(repeating: 0, count: 12), Data([0x90, 111, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])])
+func malformedRTPIsRejected(_ data: Data) { #expect(throws: RTPError.self) { try RTPPacket(data: data) } }
+@Test func jitterReordersHandlesRolloverAndConcealsLoss() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ sequence: UInt16) -> RTPPacket { .init(payloadType: 111, sequenceNumber: sequence, timestamp: UInt32(sequence &- 65534) * 960, ssrc: 1, payload: Data([1])) }
+    buffer.insert(packet(65535)); #expect(buffer.pop() == .waiting)
+    buffer.insert(packet(65534)); #expect(buffer.pop() == .packet(packet(65534)))
+    #expect(buffer.pop() == .packet(packet(65535)))
+    buffer.insert(packet(1)); #expect(buffer.pop() == .lost); #expect(buffer.pop() == .packet(packet(1)))
+}
+@Test func DTMFEncodingHasEndBitAndNetworkDuration() throws {
+    #expect(try TelephoneEvent(digit: "#", ended: true, duration: 1280).encoded == Data([11, 0x8a, 5, 0]))
+    #expect(throws: RTPError.self) { try TelephoneEvent(digit: "z", ended: true, duration: 100) }
+}
+@Test func socketUsesItsAdvertisedPortForBothDirections() async throws {
+    let a = try UDPSocket(), b = try UDPSocket()
+    defer { a.close(); b.close() }
+    try await a.connect(host: "127.0.0.1", port: b.localPort)
+    try await b.connect(host: "127.0.0.1", port: a.localPort)
+    try await a.send(Data([1, 2, 3]))
+    var iterator = b.datagrams.makeAsyncIterator()
+    #expect(await iterator.next() == Data([1, 2, 3]))
+}
+
+@Test(.timeLimit(.minutes(1))) func dualStackSocketReceivesAndSendsIPv4Media() async throws {
+    let dual = try UDPSocket(ipv6: true), ipv4 = try UDPSocket()
+    defer { dual.close(); ipv4.close() }
+    try await dual.connect(host: "127.0.0.1", port: ipv4.localPort)
+    try await ipv4.connect(host: "127.0.0.1", port: dual.localPort)
+    try await dual.send(Data([1])); try await ipv4.send(Data([2]))
+    var a = dual.datagrams.makeAsyncIterator(), b = ipv4.datagrams.makeAsyncIterator()
+    #expect(await a.next() == Data([2])); #expect(await b.next() == Data([1]))
+}
+
+@Test(.timeLimit(.minutes(1))) func DTMFSequenceFinishesAfterAllEndPacketsAreSent() async throws {
+    let sender = try OpusRTPSession(), receiver = try UDPSocket()
+    defer { receiver.close() }
+    try await sender.start(remote: OpusSDP.parameters(in: OpusSDP.offer(address: "127.0.0.1", port: receiver.localPort)))
+    try await receiver.connect(host: "127.0.0.1", port: sender.localPort)
+    let received = Task {
+        var packets: [RTPPacket] = []
+        for await data in receiver.datagrams {
+            if let packet = try? RTPPacket(data: data) { packets.append(packet) }
+            if packets.count == 20 { return packets }
+        }
+        return packets
+    }
+    try await sender.sendDTMFSequence("#1")
+    let packets = await received.value
+    #expect(packets.count == 20)
+    for (digit, group) in zip([UInt8(11), 1], [Array(packets.prefix(10)), Array(packets.suffix(10))]) {
+        #expect(group.allSatisfy { $0.payload.first == digit })
+        #expect(group.filter { $0.payload.count == 4 && $0.payload[1] & 0x80 != 0 }.count == 3)
+        #expect(Set(group.map(\.timestamp)).count == 1)
+        #expect(group.first?.marker == true)
+    }
+    await sender.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) func PBXCanReplaceItsRTPSourceWithoutAnSDPChange() async throws {
+    let receiver = try OpusRTPSession(ipv6: true), sender = try UDPSocket()
+    defer { sender.close() }
+    let parameters = try OpusSDP.parameters(in: OpusSDP.offer(address: "127.0.0.1", port: sender.localPort))
+    try await receiver.start(remote: parameters)
+    try await sender.connect(host: "127.0.0.1", port: receiver.localPort)
+    let frames = await receiver.audioFrames()
+    let heardNewSource = Task {
+        var loud = false
+        for await frame in frames { if frame.contains(where: { abs($0) > 0.15 }) { loud = true } }
+        return loud
+    }
+    for source in [UInt32(1), 2] {
+        let codec = try OpusVoiceCodec()
+        let amplitude: Double = source == 1 ? 0.01 : 0.4
+        let samples = (0..<960).map { Float(sin(Double($0) * 2 * .pi * 1_000 / 48_000) * amplitude) }
+        for index in 0..<12 {
+            let packet = RTPPacket(payloadType: 111, sequenceNumber: UInt16(index),
+                                   timestamp: source * 100_000 + UInt32(index * 960), ssrc: source,
+                                   payload: try codec.encode(samples))
+            try await sender.send(packet.encoded())
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+    try await Task.sleep(for: .milliseconds(100))
+    await receiver.stop()
+    #expect(await heardNewSource.value)
+}
+
+@Test func RTCPCompoundRoundTripsReportsAndSignedLoss() throws {
+    let report = RTCPReceptionReport(ssrc: 7, fractionLost: 12, cumulativeLost: -2,
+        highestSequence: 65540, jitter: 150, lastSenderReport: 123, delaySinceLastSenderReport: 65536)
+    let packets: [RTCPPacket] = [
+        .senderReport(ssrc: 42, ntp: 0x1234_5678_abcd_ef00, rtpTimestamp: 1234, packetCount: 8, octetCount: 960, reports: [report]),
+        .sourceDescription(ssrc: 42, cname: "test@sipkit.invalid"), .bye(sources: [42])
+    ]
+    let encoded = try packets.reduce(into: Data()) { $0.append(try $1.encoded()) }
+    #expect(try RTCPPacket.parseCompound(encoded) == packets)
+    #expect(throws: RTPError.self) { try RTCPPacket.parseCompound(encoded.dropLast()) }
+}
+@Test func RTCPStatisticsCountLossWithoutCountingDuplicates() throws {
+    var stats = RTPReceptionStatistics()
+    func packet(_ sequence: UInt16) -> RTPPacket { .init(payloadType: 111, sequenceNumber: sequence, timestamp: UInt32(sequence) * 960, ssrc: 1, payload: Data([1])) }
+    stats.receive(packet(10), arrival: 1); stats.receive(packet(12), arrival: 1.04); stats.receive(packet(12), arrival: 1.04)
+    let value = stats.report(lastSR: 0, delay: 0)
+    let report = try #require(value)
+    #expect(report.cumulativeLost == 1); #expect(report.fractionLost == 85); #expect(report.highestSequence == 12)
+}
+@Test func timestampPlayoutIgnoresDTMFSequenceGapsAndWraps() {
+    var jitter = RTPJitterBuffer(prefetchPackets: 1)
+    let a = RTPPacket(payloadType: 111, sequenceNumber: 100, timestamp: UInt32.max - 959, ssrc: 1, payload: Data([1]))
+    let b = RTPPacket(payloadType: 111, sequenceNumber: 109, timestamp: 0, ssrc: 1, payload: Data([2]))
+    jitter.insert(a); jitter.insert(b)
+    #expect(jitter.pop() == .packet(a)); #expect(jitter.pop() == .packet(b))
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: AudioCodec.allCases)
+func voiceTravelsAcrossRealRTPSocketPairs(_ codec: AudioCodec) async throws {
+    let sender = try RTPAudioSession(), receiver = try RTPAudioSession()
+    let senderOffer = try AudioSDP.offer(address: "127.0.0.1", port: sender.localPort, codecs: [codec])
+    let receiverOffer = try AudioSDP.offer(address: "127.0.0.1", port: receiver.localPort, codecs: [codec])
+    try await sender.start(remote: AudioSDP.parameters(in: receiverOffer))
+    try await receiver.start(remote: AudioSDP.parameters(in: senderOffer))
+    #expect(sender.localPort % 2 == 0); #expect(receiver.localPort % 2 == 0)
+    let frames = await receiver.audioFrames()
+    let collected = Task { () -> (Int, Float) in
+        var count = 0, energy: Float = 0
+        for await samples in frames {
+            count += 1; energy += samples.reduce(0) { $0 + $1 * $1 }
+            if count == 6 { break }
+        }
+        return (count, energy)
+    }
+    for frame in 0..<10 {
+        let samples = (0..<960).map { Float(sin(Double(frame * 960 + $0) * 2 * .pi * 440 / 48_000) * 0.2) }
+        try await sender.send(samples: samples); try await Task.sleep(for: .milliseconds(20))
+    }
+    let result = await collected.value
+    #expect(result.0 == 6); #expect(result.1 > 1)
+    await sender.stop(); await receiver.stop()
+}

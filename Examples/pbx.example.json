@@ -1,0 +1,9 @@
+{
+  "username": "test-extension",
+  "password": "SET_LOCALLY",
+  "domain": "pbx.example.com",
+  "port": 5061,
+  "host": "pbx.example.com",
+  "mediaAddress": "192.0.2.10",
+  "codec": "opus"
+}
