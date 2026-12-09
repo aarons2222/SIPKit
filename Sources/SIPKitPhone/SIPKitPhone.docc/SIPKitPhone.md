@@ -52,11 +52,15 @@ nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AV
 }
 ```
 
-For a push-first incoming call, promptly report the push to CallKit and keep its UUID. Map the matching SIP dialog to that UUID once the INVITE arrives. On Answer, call `answer(_:)` with the SIP call ID. Incoming calls move from `.connecting` to `.active` when the peer acknowledges the answer. Keep one consumer for the event stream and distribute updates to your views from that consumer.
+For a push-first incoming call, promptly report the push to CallKit and keep its UUID. Map the matching SIP dialog to that UUID once the INVITE arrives. On Answer, call `answer(_:)` with the SIP call ID. Incoming calls move from `.connecting` to `.active` when the peer acknowledges the answer. Keep one consumer for the event stream and distribute updates to your views from that consumer. If the consumer falls behind far enough to overflow the stream, the endpoint disconnects. After the stream ends, create a new endpoint before registering again.
 
 ### Call controls and shutdown
 
-Use `setMuted(_:callID:)`, `setHeld(_:callID:)` and `sendDTMF(_:callID:)` for the corresponding CallKit actions. Await the whole digit sequence when using PBX transfer codes. With two calls, `focusCall(_:)` holds the previous call and resumes the chosen one. On sign-out, hang up live calls, await `unregister()`, then await `disconnect()`.
+Use `setMuted(_:callID:)`, `setHeld(_:callID:)` and `sendDTMF(_:callID:)` for the corresponding CallKit actions. SIPPhone sends overlapping keypad requests in the order it receives them. Await the whole sequence when using PBX transfer codes.
+
+With two calls, `focusCall(_:)` holds the previous call and resumes the chosen one. If SIPPhone automatically held a call to place or answer a second call, it resumes the first if the second ends before connecting.
+
+Hanging up an established call ends local media immediately. The asynchronous `hangUp(_:)` operation also waits for the peer’s response and can report a signalling error after the local call has ended. On sign-out, hang up live calls, await `unregister()`, then await `disconnect()`.
 
 ### Custom integration
 
@@ -70,7 +74,7 @@ The client uses system-trusted TLS and Digest registration. RTP/AVP audio uses s
 
 After a network change, wait for a usable route before calling `recoverConnection()`. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
 
-Transient registration failures are retried with backoff until registration succeeds or the account is unregistered or disconnected. Restoring an active call still requires the application's network recovery handling.
+SIPKit retries transient registration failures with backoff. If a registration times out, the retry opens a fresh TLS connection. When the phone’s contact address changes, the registration asks the PBX to expire the phone’s earlier contact. After sign-out, a network recovery callback leaves the account signed out. The application still initiates recovery for active calls.
 
 ## Topics
 

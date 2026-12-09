@@ -29,6 +29,9 @@ public final class NativeCallAudio {
                 do { try self.start(session: session) } catch { self.stop() }
             })
     }
+    deinit {
+        sendTask?.cancel(); playbackTask?.cancel(); capture?.finish()
+    }
     public func prepare() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()

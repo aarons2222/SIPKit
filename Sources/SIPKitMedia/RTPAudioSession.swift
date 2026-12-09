@@ -209,7 +209,8 @@ public actor RTPAudioSession {
         remote = nil; jitter.reset()
     }
     private func receive(_ data: Data) {
-        guard let remote, let packet = try? RTPPacket(data: data) else { return }
+        guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly,
+              let packet = try? RTPPacket(data: data) else { return }
         if packet.payloadType == remote.telephoneEventPayloadType {
             if remoteSSRC == packet.ssrc, packet.payload.count >= 4 {
                 statistics.receive(packet, arrival: ProcessInfo.processInfo.systemUptime, measureJitter: false)
@@ -234,19 +235,28 @@ public actor RTPAudioSession {
     private func resetPlayout() { jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
     private func playout() {
         guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly else { return }
-        do {
-            for _ in 0..<8 where decodedSamples.count < 960 {
-                switch jitter.pop() {
-                case .waiting: return
+        for _ in 0..<8 where decodedSamples.count < 960 {
+            let item = jitter.pop()
+            do {
+                switch item {
+                case .waiting:
+                    guard !decodedSamples.isEmpty else { return }
+                    decodedSamples += Array(repeating: 0, count: 960 - decodedSamples.count)
                 case .packet(let packet): decodedSamples += try codec.decode(packet.payload, frameSamples: jitter.lastFrameSamples)
                 case .lost:
                     if let next = jitter.nextPacket {
                         decodedSamples += try codec.decode(next.payload, frameSamples: jitter.lastFrameSamples, fec: true)
                     } else { decodedSamples += try codec.decode(nil, frameSamples: jitter.lastFrameSamples) }
                 }
+            } catch {
+                let duration = jitter.lastFrameSamples
+                let silenceCount = duration * 48_000 / Int(remote.codec.clockRate)
+                decodedSamples += (try? codec.decode(nil, frameSamples: duration)) ?? [Float](repeating: 0, count: silenceCount)
             }
-            if decodedSamples.count >= 960 { publish(Array(decodedSamples.prefix(960))); decodedSamples.removeFirst(960) }
-        } catch { publish((try? codec.decode(nil, frameSamples: jitter.lastFrameSamples)) ?? [Float](repeating: 0, count: 960)) }
+        }
+        if decodedSamples.count >= 960 {
+            publish(Array(decodedSamples.prefix(960))); decodedSamples.removeFirst(960)
+        }
     }
     private func receiveControl(_ data: Data) {
         guard let packets = try? RTCPPacket.parseCompound(data) else { return }

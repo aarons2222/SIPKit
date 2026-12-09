@@ -313,3 +313,57 @@ func voiceTravelsAcrossRealRTPSocketPairs(_ codec: AudioCodec) async throws {
     try await session.sendDTMF("1", durationMilliseconds: 40)
     await session.stop()
 }
+
+@Test func jitterRefillRejectsPreviouslyPlayedPacketsAcrossRollover() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ seq: UInt16, _ ts: UInt32) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: seq, timestamp: ts, ssrc: 1, payload: Data([1]))
+    }
+    let old = packet(65534, 1000), last = packet(65535, 1960)
+    buffer.insert(old); buffer.insert(last)
+    #expect(buffer.pop() == .packet(old)); #expect(buffer.pop() == .packet(last))
+    #expect(buffer.pop() == .lost); #expect(buffer.pop() == .lost)
+    buffer.insert(old); buffer.insert(last)
+    #expect(buffer.pop() == .waiting)
+    let first = packet(0, 10000), second = packet(1, 10960)
+    buffer.insert(second); buffer.insert(last); buffer.insert(first)
+    #expect(buffer.pop() == .packet(first)); #expect(buffer.pop() == .packet(second))
+}
+
+@Test func overlappingAudioPacketCannotKeepAnEmptyJitterBufferPlayingLossForever() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ seq: UInt16, _ ts: UInt32) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: seq, timestamp: ts, ssrc: 1, payload: Data([1]))
+    }
+    let first = packet(1, 0), overlap = packet(2, 480), next = packet(3, 960)
+    buffer.insert(first); buffer.insert(overlap); buffer.insert(next)
+    #expect(buffer.pop() == .packet(first)); #expect(buffer.pop() == .packet(next))
+    #expect(buffer.pop() == .lost); #expect(buffer.pop() == .lost); #expect(buffer.pop() == .waiting)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [AudioCodec.pcmu, .pcma])
+func variablePacketDurationsDeliverTwentyMillisecondPlaybackFrames(_ codec: AudioCodec) async throws {
+    let receiver = try RTPAudioSession(), sender = try UDPSocket()
+    defer { sender.close() }
+    let remote = try AudioSDP.parameters(in: AudioSDP.offer(address: "127.0.0.1", port: sender.localPort, codecs: [codec]))
+    try await receiver.start(remote: remote)
+    try await sender.connect(host: "127.0.0.1", port: receiver.localPort)
+    let frames = await receiver.audioFrames()
+    let sizes = Task {
+        var counts: [Int] = []
+        for await frame in frames { counts.append(frame.count) }
+        return counts
+    }
+    var timestamp: UInt32 = .max - 120
+    for (index, size) in [80, 240, 40, 80, 160, 240, 80, 40, 80].enumerated() {
+        let packet = RTPPacket(payloadType: remote.payloadType, sequenceNumber: UInt16(index), timestamp: timestamp,
+                               ssrc: 91, payload: Data(repeating: 0x45, count: size))
+        try await sender.send(packet.encoded())
+        timestamp &+= UInt32(size)
+    }
+    try await Task.sleep(for: .milliseconds(400))
+    await receiver.stop()
+    let counts = await sizes.value
+    #expect(counts.count >= 6)
+    #expect(counts.allSatisfy { $0 == 960 })
+}

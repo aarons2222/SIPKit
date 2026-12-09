@@ -26,15 +26,15 @@ public struct SIPURI: Hashable, Sendable, CustomStringConvertible {
               let colon = value.firstIndex(of: ":") else { throw SIPKitError.invalidURI(value) }
         let scheme = value[..<colon].lowercased()
         guard scheme == "sip" || scheme == "sips" else { throw SIPKitError.invalidURI(value) }
-        let address = value[value.index(after: colon)...].split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
-        let authority = address.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0]
-        let hostPort: Substring
-        if let at = authority.lastIndex(of: "@") {
-            let username = String(authority[..<at])
+        var address = value[value.index(after: colon)...]
+        if let at = address.firstIndex(of: "@") {
+            let username = String(address[..<at])
             guard !username.isEmpty else { throw SIPKitError.invalidURI(value) }
             user = username
-            hostPort = authority[authority.index(after: at)...]
-        } else { user = nil; hostPort = authority }
+            address = address[address.index(after: at)...]
+        } else { user = nil }
+        let hostPort = address.prefix { $0 != ";" && $0 != "?" }
+        guard !hostPort.isEmpty, !hostPort.contains("@") else { throw SIPKitError.invalidURI(value) }
         let hostname: String
         let portText: Substring?
         if hostPort.first == "[" {
@@ -176,28 +176,48 @@ public struct SIPStreamDecoder: Sendable {
     public static let maximumHeaderBytes = 65_536
     public static let maximumBodyBytes = 262_144
     private var buffer = Data()
+    private static let delimiter = Data([13, 10, 13, 10])
+    private var searchOffset = 0
+    private var pendingBody: (message: SIPMessage, length: Int)?
     public init() {}
     public mutating func append(_ bytes: Data) throws -> [SIPMessage] {
-        guard bytes.count <= Self.maximumBodyBytes + Self.maximumHeaderBytes,
-              buffer.count + bytes.count <= 2 * (Self.maximumBodyBytes + Self.maximumHeaderBytes) else {
-            throw SIPKitError.messageTooLarge
-        }
-        buffer.append(bytes)
         var result: [SIPMessage] = []
+        var cursor = bytes.startIndex
+        while cursor < bytes.endIndex {
+            let end = cursor + min(bytes.endIndex - cursor, Self.maximumHeaderBytes)
+            buffer.append(contentsOf: bytes[cursor..<end])
+            try drain(into: &result)
+            cursor = end
+        }
+        return result
+    }
+    private mutating func drain(into result: inout [SIPMessage]) throws {
         while true {
-            while buffer.starts(with: [13, 10]) { buffer.removeFirst(2) }
-            guard let delimiter = buffer.range(of: Data([13, 10, 13, 10])) else {
-                guard buffer.count <= Self.maximumHeaderBytes else { throw SIPKitError.messageTooLarge }
-                break
+            if var body = pendingBody {
+                guard buffer.count >= body.length else { return }
+                body.message.body = Data(buffer.prefix(body.length))
+                buffer.removeFirst(body.length)
+                pendingBody = nil
+                result.append(body.message)
+                continue
+            }
+            while buffer.starts(with: [13, 10]) { buffer.removeFirst(2); searchOffset = 0 }
+            let search = (buffer.startIndex + searchOffset)..<buffer.endIndex
+            guard let delimiter = buffer.range(of: Self.delimiter, in: search) else {
+                let excess = buffer.count - Self.maximumHeaderBytes
+                if excess > 0 {
+                    guard excess <= 3, (excess...3).contains(where: { buffer.suffix($0).elementsEqual(Self.delimiter.prefix($0)) }) else {
+                        throw SIPKitError.messageTooLarge
+                    }
+                }
+                searchOffset = max(0, buffer.count - 3)
+                return
             }
             let headLength = buffer.distance(from: buffer.startIndex, to: delimiter.lowerBound)
             guard headLength <= Self.maximumHeaderBytes else { throw SIPKitError.messageTooLarge }
-            var (message, length) = try SIPMessage.parseHead(Data(buffer[..<delimiter.lowerBound]))
-            let end = delimiter.upperBound + length
-            guard buffer.endIndex >= end else { break }
-            message.body = Data(buffer[delimiter.upperBound..<end]); result.append(message)
-            buffer.removeSubrange(..<end)
+            pendingBody = try SIPMessage.parseHead(Data(buffer[..<delimiter.lowerBound]))
+            buffer.removeSubrange(..<delimiter.upperBound)
+            searchOffset = 0
         }
-        return result
     }
 }

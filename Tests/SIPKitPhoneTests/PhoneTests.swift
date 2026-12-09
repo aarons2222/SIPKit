@@ -12,11 +12,11 @@ private actor PhoneTransport: SIPTransport {
     func connect() -> SIPConnectionInfo { .init(localAddress: "127.0.0.1", localPort: 50610) }
     func send(_ message: SIPMessage) { sent.append(message) }
     func close() { incoming.finish() }
-    func reply(to request: SIPMessage, body: Data = Data()) {
-        var response = SIPMessage(.response(status: 200, reason: "OK"), headers: request.headers.filter {
+    func reply(to request: SIPMessage, status: Int = 200, body: Data = Data()) {
+        var response = SIPMessage(.response(status: status, reason: "Test"), headers: request.headers.filter {
             ["via", "from", "to", "call-id", "cseq"].contains($0.name.lowercased())
         }, body: body)
-        if request.method == "INVITE" { response["To"] = (request["To"] ?? "") + ";tag=peer" }
+        if request.method == "INVITE", let to = request["To"], !to.contains(";tag=") { response["To"] = to + ";tag=peer" }
         response["Contact"] = "<sip:test@127.0.0.1:5061;transport=tls>"
         response["Expires"] = "300"
         if !body.isEmpty { response["Content-Type"] = "application/sdp" }
@@ -46,7 +46,9 @@ func phoneAPIHandlesMediaAndRetainsTheCallKitHandle(_ codec: AudioCodec) async t
     let invite = try await transport.next(1)
     let offer = try SessionDescription(data: invite.body)
     #expect(try AudioSDP.parameters(in: offer).codec == codec)
-    let endpoint = try RTPAudioSession(ipv6: true)
+    let endpoint = try UDPSocket(ipv6: true)
+    defer { endpoint.close() }
+    try await endpoint.connect(host: "127.0.0.1", port: offer.media[0].port)
     let answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: endpoint.localPort, codecs: [codec])
     await transport.reply(to: invite, body: try answer.encoded())
     #expect(try await transport.next(2).method == "ACK")
@@ -58,11 +60,22 @@ func phoneAPIHandlesMediaAndRetainsTheCallKitHandle(_ codec: AudioCodec) async t
     #expect(await phone.negotiatedCodec(for: id) == codec)
     await #expect(throws: SIPKitError.self) { try await phone.call("sip:test@example.com", id: id) }
     // A duplicate Start must not replace/remove the established media session.
-    try await phone.sendDTMF("1", callID: id)
+    var packets = endpoint.datagrams.makeAsyncIterator()
+    let firstDigit = Task { try await phone.sendDTMF("1", callID: id) }
+    let firstPacket = try RTPPacket(data: #require(await packets.next()))
+    #expect(firstPacket.marker && firstPacket.payload.first == 1)
+    let secondDigit = Task { try await phone.sendDTMF("2", callID: id) }
+    try await firstDigit.value; try await secondDigit.value
+    var markers: [UInt8] = []
+    for _ in 1..<20 {
+        let packet = try RTPPacket(data: #require(await packets.next()))
+        if packet.marker, let digit = packet.payload.first { markers.append(digit) }
+    }
+    #expect(markers == [2])
     let hangingUp = Task { try await phone.hangUp(id) }
     let bye = try await transport.next(3); #expect(bye.method == "BYE")
     await transport.reply(to: bye); try await hangingUp.value
-    await phone.disconnect(); await endpoint.stop()
+    await phone.disconnect()
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor
@@ -109,4 +122,43 @@ func concurrentRecoveryRelocatesEachLiveCallOnlyOnce() async throws {
     #expect(connections.count == 2)
     #expect(await phone.negotiatedCodec(for: id) == .pcmu)
     await phone.disconnect(); await peer.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func aRejectedSecondCallRestoresTheCallSIPPhoneAutomaticallyHeld() async throws {
+    let transport = PhoneTransport()
+    let configuration = try SIPPhoneAccount(username: "test", password: "test", domain: "example.com", codec: .pcmu)
+    let phone = SIPPhone(account: configuration, transportFactory: { transport })
+    var events = phone.events.makeAsyncIterator()
+    let remote = try RTPAudioSession()
+    func answer(_ invite: SIPMessage) async throws {
+        let offer = try SessionDescription(data: invite.body)
+        let answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: remote.localPort)
+        await transport.reply(to: invite, body: try answer.encoded())
+    }
+    let first = Task { try await phone.call("sip:first@example.com") }
+    await transport.reply(to: try await transport.next(0))
+    let firstID = try await first.value
+    try await answer(transport.next(1))
+    while let event = await events.next() {
+        if case .callChanged(let call) = event, call.id == firstID, call.phase == .active { break }
+    }
+    let second = Task { try await phone.call("sip:second@example.com") }
+    let hold = try await transport.next(3)
+    #expect(try AudioSDP.parameters(in: SessionDescription(data: hold.body)).direction == .sendonly)
+    try await answer(hold)
+    _ = try await second.value
+    let secondInvite = try await transport.next(5)
+    await transport.reply(to: secondInvite, status: 486)
+    #expect(try await transport.next(6).method == "ACK")
+    let resume = try await transport.next(7)
+    #expect(resume["Call-ID"] == hold["Call-ID"])
+    #expect(try AudioSDP.parameters(in: SessionDescription(data: resume.body)).direction == .sendrecv)
+    try await answer(resume)
+    _ = try await transport.next(8)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while phone.focusedCallID != firstID, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(phone.focusedCallID == firstID)
+    #expect(phone.calls.count == 1 && phone.calls.first?.localHeld == false)
+    await phone.disconnect(); await remote.stop()
 }

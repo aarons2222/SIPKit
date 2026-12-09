@@ -68,3 +68,20 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     offer.media[0].transport = "RTP/SAVP"
     #expect(throws: SIPKitError.self) { try OpusSDP.parameters(in: offer) }
 }
+
+@Test func streamAcceptsCoalescedMessagesWithinTheirIndividualSizeLimits() throws {
+    var first = SIPMessage(.response(status: 200, reason: "OK"))
+    first.body = Data(repeating: 65, count: 175_000)
+    var second = first
+    second.body = Data(repeating: 66, count: 180_000)
+    var decoder = SIPStreamDecoder()
+    let combined = try first.encoded() + second.encoded()
+    let decoded = try decoder.append(combined)
+    #expect(decoded.map(\.body) == [first.body, second.body])
+}
+
+@Test func sipTelephoneSubscriberParametersStayWithTheUser() throws {
+    let uri = try SIPURI("sip:1234;phone-context=example.org@pbx.example.org:5061;user=phone")
+    #expect(uri.user == "1234;phone-context=example.org")
+    #expect(uri.host == "pbx.example.org" && uri.port == 5061)
+}

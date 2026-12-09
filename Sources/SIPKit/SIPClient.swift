@@ -1,5 +1,14 @@
 import Foundation
 
+private extension SIPKitError {
+    var isConnectionFailure: Bool {
+        switch self {
+        case .timedOut, .transport: true
+        default: false
+        }
+    }
+}
+
 public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let identity: SIPURI
     public let registrar: SIPURI
@@ -60,6 +69,7 @@ public enum SIPEvent: Sendable, Equatable {
 public actor SIPClient {
     public nonisolated let events: AsyncStream<SIPEvent>
     private let eventContinuation: AsyncStream<SIPEvent>.Continuation
+    private var eventsClosed = false
     private let account: SIPAccount
     private let transportFactory: @Sendable () -> any SIPTransport
     private var transport: (any SIPTransport)?
@@ -70,6 +80,8 @@ public actor SIPClient {
     private var registrationTask: Task<Void, Never>?
     private var registrationScheduleID = UUID()
     private var registrationDesired = false
+    private var registrationIntent = UUID()
+    private static let unregisterBusy = SIPKitError.invalidState("Cannot unregister while a call is live")
     private var registrationRetryDelay = 1.0
     private var registrationOperation: Task<Void, Error>?
     private var registrationOperationEnabled = true
@@ -80,14 +92,32 @@ public actor SIPClient {
     public private(set) var registrationState: SIPRegistration = .unregistered
     private var connectionGeneration = UUID()
     private var registrationCSeq: UInt32 = 0
+    // The registrar may have applied an update even when its response was lost.
+    private var registrationContacts: [String: ContinuousClock.Instant] = [:]
     private let registrationID = UUID().uuidString + "@sipkit.invalid"
     private let registrationTag = UUID().uuidString
     private var records: [UUID: Dialog] = [:]
     private var hangupOperations: [UUID: Task<Void, Error>] = [:]
-    private var cancelledDials: [UUID: Date] = [:]
+    private var cancelledDials: [UUID: ContinuousClock.Instant] = [:]
     private var pending: [String: Transaction] = [:]
     private var pendingWrites: [UUID: PendingWrite] = [:]
     private var serverCache: [String: CachedResponse] = [:]
+    private struct AnswerKey: Hashable {
+        let transaction: String
+        let localTag: String
+        let remoteTag: String
+        init?(_ message: SIPMessage) {
+            guard let transaction = SIPClient.transactionKey(message),
+                  let localTag = SIPClient.parameter("tag", in: message["From"] ?? ""),
+                  let remoteTag = SIPClient.parameter("tag", in: message["To"] ?? "") else { return nil }
+            self.transaction = transaction; self.localTag = localTag; self.remoteTag = remoteTag
+        }
+    }
+    private enum InviteACK {
+        case sent(SIPMessage)
+        case awaitingLateAnswer(call: UUID, target: SIPURI)
+    }
+    private var acknowledgements: [AnswerKey: (ack: InviteACK, expires: ContinuousClock.Instant)] = [:]
 
     private struct Transaction {
         let request: SIPMessage
@@ -95,7 +125,7 @@ public actor SIPClient {
         var deadline: Task<Void, Never>
         let callID: UUID?
     }
-    private struct CachedResponse { let message: SIPMessage; let expires: Date }
+    private struct CachedResponse { let message: SIPMessage; let expires: ContinuousClock.Instant }
     private struct PendingWrite {
         let continuation: CheckedContinuation<Void, Error>
         let deadline: Task<Void, Never>
@@ -120,11 +150,12 @@ public actor SIPClient {
         var awaitingACK: UInt32?
         var answerResponse: SIPMessage?
         var answerTimer: Task<Void, Never>?
-        var endedAt: Date?
+        var endedAt: ContinuousClock.Instant?
         var established = false
         var negotiationGeneration: UUID?
         var recoveryDeadline: Task<Void, Never>?
-        var lateBYESent = false
+        var selectedInitialTag: String?
+        var earlyAnswers: [String: SessionDescription] = [:]
     }
 
     public init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
@@ -133,6 +164,12 @@ public actor SIPClient {
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(256))
     }
     public var localConnection: SIPConnectionInfo? { connectionInfo }
+    deinit {
+        receiveTask?.cancel(); registrationTask?.cancel()
+        for record in records.values { record.answerTimer?.cancel(); record.recoveryDeadline?.cancel() }
+        eventContinuation.finish()
+        if let transport { Task { await transport.close() } }
+    }
     public func audioOffer(port: UInt16, address: String? = nil) throws -> SessionDescription {
         guard let connectionInfo else { throw SIPKitError.invalidState("Register before creating media") }
         return try AudioSDP.offer(address: address ?? connectionInfo.localAddress, port: port, codecs: account.codecs)
@@ -146,6 +183,7 @@ public actor SIPClient {
     public var calls: [SIPCall] { records.values.map(\.call).filter { ![.ended, .failed].contains($0.phase) } }
 
     public func connect() async throws {
+        try requireEventStream()
         if let operation = connectionOperation { try await operation.value; return }
         guard connectionInfo == nil else { return }
         let token = UUID(); connectionOperationID = token
@@ -177,13 +215,21 @@ public actor SIPClient {
     }
 
     public func register(forceRefresh: Bool = false) async throws {
-        registrationDesired = true
-        try await changeRegistration(enabled: true, forceRefresh: forceRefresh)
+        try requireEventStream()
+        let changed = setRegistrationIntent(true)
+        try await changeRegistration(enabled: true, forceRefresh: changed || forceRefresh)
+    }
+    @discardableResult private func setRegistrationIntent(_ enabled: Bool) -> Bool {
+        guard registrationDesired != enabled else { return false }
+        registrationDesired = enabled; registrationIntent = UUID(); registrationRetryDelay = 1
+        return true
     }
     private func changeRegistration(enabled: Bool, forceRefresh: Bool = false) async throws {
+        let intent = registrationIntent
         while let operation = registrationOperation {
             let same = registrationOperationEnabled == enabled
             do { try await operation.value } catch { if same { throw error } }
+            guard intent == registrationIntent else { throw CancellationError() }
             if same { return }
         }
         if enabled, !forceRefresh, case .registered(let expiry) = registrationState, expiry.timeIntervalSinceNow > 10 { return }
@@ -194,9 +240,12 @@ public actor SIPClient {
             defer { if self.registrationOperationID == token { self.registrationOperation = nil } }
             if enabled { try await self.runRegistration() }
             else {
-                guard self.calls.isEmpty else { throw SIPKitError.invalidState("Cannot unregister while a call is live") }
+                guard self.calls.isEmpty else { throw Self.unregisterBusy }
                 self.registrationTask?.cancel(); self.registrationTask = nil
-                _ = try await self.performRegistration(expires: 0)
+                if self.connectionInfo != nil || !self.registrationContacts.isEmpty {
+                    try await self.connect()
+                    _ = try await self.performRegistration(expires: 0)
+                }
                 if self.registrationOperationID == token { self.emit(.registration(.unregistered)) }
             }
         }
@@ -206,20 +255,30 @@ public actor SIPClient {
     private func runRegistration() async throws {
         lastRegistrationStatus = 0
         let token = registrationOperationID
+        var generation: UUID?
         cancelRegistrationSchedule()
         emit(.registration(.registering))
         do {
+            guard (1...86_400).contains(account.registrationLifetime) else { throw SIPKitError.invalidState("Registration lifetime must be 1...86400 seconds") }
             try await connect()
+            generation = connectionGeneration
             let expires = try await performRegistration(expires: account.registrationLifetime)
             guard registrationOperationID == token, !Task.isCancelled else { throw CancellationError() }
+            guard connectionGeneration == generation, connectionInfo != nil else { throw SIPKitError.transport("Registration connection closed") }
             emit(.registration(.registered(expires: Date().addingTimeInterval(Double(expires)))))
             registrationRetryDelay = 1
-            scheduleRegistration(after: max(1, Double(expires) * 0.8))
+            if registrationDesired { scheduleRegistration(after: Double(expires) * 0.8) }
         } catch {
             if registrationOperationID == token, !Task.isCancelled {
-                emit(.registration(.failed(String(describing: error))))
-                if registrationDesired && Self.isTransientRegistrationFailure(error) {
-                    scheduleRegistrationRetry()
+                if let generation, generation == connectionGeneration,
+                   let failure = error as? SIPKitError, failure.isConnectionFailure {
+                    await connectionLost(String(describing: error), generation: generation)
+                } else {
+                    emit(.registration(.failed(String(describing: error))))
+                }
+                if registrationOperationID == token, registrationDesired {
+                    if Self.isTransientRegistrationFailure(error) { scheduleRegistrationRetry() }
+                    else { setRegistrationIntent(false) }
                 }
             }
             throw error
@@ -260,17 +319,26 @@ public actor SIPClient {
         }
     }
     public func unregister() async throws {
-        guard calls.isEmpty else { throw SIPKitError.invalidState("Cannot unregister while a call is live") }
-        registrationDesired = false
+        guard calls.isEmpty else { throw Self.unregisterBusy }
+        let wasEnabled = registrationDesired
+        setRegistrationIntent(false)
+        let intent = registrationIntent
         cancelRegistrationSchedule()
-        try await changeRegistration(enabled: false)
+        do { try await changeRegistration(enabled: false) }
+        catch let error as SIPKitError where error == Self.unregisterBusy {
+            if wasEnabled, registrationIntent == intent {
+                setRegistrationIntent(true)
+                scheduleRegistrationRetry()
+            }
+            throw error
+        }
     }
     public func disconnect() async {
         connectionOperationID = UUID(); connectionOperation?.cancel(); connectionOperation = nil
         reconnectOperationID = UUID(); reconnectOperation?.cancel(); reconnectOperation = nil
         for operation in hangupOperations.values { operation.cancel() }; hangupOperations.removeAll()
         registrationOperationID = UUID(); registrationOperation?.cancel(); registrationOperation = nil
-        registrationDesired = false
+        registrationDesired = false; registrationIntent = UUID(); registrationRetryDelay = 1
         cancelRegistrationSchedule()
         let old = transport; transport = nil; connectionInfo = nil; connectionGeneration = UUID()
         receiveTask?.cancel(); receiveTask = nil
@@ -283,6 +351,7 @@ public actor SIPClient {
 
     /// Returns immediately; progress and terminal results arrive on events.
     public func dial(_ destination: SIPURI, offer: SessionDescription, id: UUID = UUID()) async throws -> UUID {
+        try requireEventStream()
         guard connectionInfo != nil else { throw SIPKitError.invalidState("Connect before dialling") }
         prune()
         guard cancelledDials[id] == nil else { throw CancellationError() }
@@ -296,6 +365,7 @@ public actor SIPClient {
         records[id] = Dialog(call: call, invite: request, localHeader: request["From"]!, remoteHeader: request["To"]!,
                              target: destination, localCSeq: 1, localSDP: offer)
         emit(.callChanged(call))
+        try requireEventStream()
         Task { await self.performOutgoing(id) }
         return id
     }
@@ -338,19 +408,14 @@ public actor SIPClient {
     public func reject(_ id: UUID, status: Int = 486) async throws {
         guard let record = records[id], !record.call.outgoing, [.incoming, .ringing].contains(record.call.phase),
               (300...699).contains(status) else { throw SIPKitError.invalidState("Cannot reject this call") }
-        records[id]?.call.phase = .ending
-        do {
-            try await respond(to: record.invite, code: status, reason: status == 486 ? "Busy Here" : "Decline", to: record.localHeader)
-        } catch {
-            finish(id, reason: .failure(String(describing: error)))
-            throw error
-        }
         records[id]?.call.lastStatus = status
         finish(id, reason: .declined)
+        try await respond(to: record.invite, code: status, reason: status == 486 ? "Busy Here" : "Decline", to: record.localHeader)
     }
     public func hangUp(_ id: UUID) async throws {
+        if let operation = hangupOperations[id] { try await operation.value; return }
         guard var record = records[id] else {
-            cancelledDials[id] = Date(); prune(); return
+            cancelledDials[id] = .now; prune(); return
         }
         guard record.endedAt == nil else { return }
         if record.call.outgoing, !record.established {
@@ -359,7 +424,6 @@ public actor SIPClient {
             if record.receivedProvisional { Task { await self.cancelInvite(id) } }
             return
         }
-        if let operation = hangupOperations[id] { try await operation.value; return }
         if !record.established, record.call.phase == .ending { return }
         let operation = Task { try await self.performHangup(id) }
         hangupOperations[id] = operation
@@ -370,13 +434,11 @@ public actor SIPClient {
         guard var record = records[id], record.endedAt == nil else { return }
         if !record.call.outgoing, [.incoming, .ringing].contains(record.call.phase) { try await reject(id); return }
         record.call.phase = .ending; records[id] = record; emit(.callChanged(record.call))
-        do {
-            let response = try await requestInDialog("BYE", id: id)
-            guard let status = response.status, (200...299).contains(status) || status == 481 else {
-                throw Self.responseError(response)
-            }
-            finish(id, reason: .local)
-        } catch { finish(id, reason: .failure(String(describing: error))); throw error }
+        finish(id, reason: .local)
+        let response = try await requestInDialog("BYE", id: id, allowEnded: true)
+        guard let status = response.status, (200...299).contains(status) || status == 481 else {
+            throw Self.responseError(response)
+        }
     }
     public func setHeld(_ held: Bool, callID id: UUID) async throws {
         guard let record = records[id], record.call.phase == .active, let local = record.localSDP else {
@@ -411,6 +473,12 @@ public actor SIPClient {
         try await negotiate(id, description: description, held: nil)
     }
     private func negotiate(_ id: UUID, description: SessionDescription, held: Bool?) async throws {
+        try Task.checkCancellation()
+        // Once an offer is on the wire, finish its ACK and media transition even if the UI task is cancelled.
+        let negotiation = Task { try await self.performNegotiation(id, description: description, held: held) }
+        try await negotiation.value
+    }
+    private func performNegotiation(_ id: UUID, description: SessionDescription, held: Bool?) async throws {
         guard var record = records[id], record.endedAt == nil, [.active, .recovering].contains(record.call.phase), !record.offerPending else {
             throw SIPKitError.invalidState("Dialog is not ready for negotiation")
         }
@@ -423,7 +491,8 @@ public actor SIPClient {
             let response = try await requestInDialog("INVITE", id: id, description: description)
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
             accepted = true
-            try await sendDialogACK(id, cseq: response.cseq?.number ?? record.localCSeq)
+            guard let current = records[id] else { throw CancellationError() }
+            try await sendDialogACK(response, dialog: current)
             let remote = try Self.sdp(in: response)
             let media = try AudioSDP.validateAnswer(remote, to: description, codecs: account.codecs)
             guard records[id]?.endedAt == nil, records[id]?.negotiationGeneration == token else { throw CancellationError() }
@@ -434,21 +503,31 @@ public actor SIPClient {
             publishMedia(remote, accepted: media, id: id)
             if let call = records[id]?.call { emit(.callChanged(call)) }
         } catch {
-            if accepted, records[id]?.endedAt == nil { _ = try? await requestInDialog("BYE", id: id) }
-            if wasRecovering || accepted { finish(id, reason: .failure(String(describing: error))) }
+            let dialogLost: Bool
+            switch error as? SIPKitError {
+            case .timedOut, .sipResponse(408, _), .sipResponse(481, _): dialogLost = true
+            default: dialogLost = false
+            }
+            if records[id]?.endedAt == nil, records[id]?.negotiationGeneration == token, wasRecovering || accepted || dialogLost {
+                finish(id, reason: .failure(String(describing: error)))
+                if accepted || dialogLost { Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) } }
+            }
             throw error
         }
     }
     /// Reopen TLS and registration while retaining confirmed dialogs. The application then
     /// relocates each RTP endpoint and calls renegotiate(); it owns route-change policy.
     public func reconnect() async throws {
+        try requireEventStream()
         if let operation = reconnectOperation { try await operation.value; return }
-        let token = UUID(); reconnectOperationID = token
-        let operation = Task { try Task.checkCancellation(); try await self.performReconnect() }
+        if !calls.isEmpty { setRegistrationIntent(true) }
+        let token = UUID(), intent = registrationIntent; reconnectOperationID = token
+        let operation = Task { try Task.checkCancellation(); try await self.performReconnect(intent: intent) }
         reconnectOperation = operation; defer { if reconnectOperationID == token { reconnectOperation = nil } }
         try await operation.value
     }
-    private func performReconnect() async throws {
+    private func performReconnect(intent: UUID) async throws {
+        guard registrationIntent == intent else { throw CancellationError() }
         connectionOperationID = UUID(); connectionOperation?.cancel(); connectionOperation = nil
         cancelRegistrationSchedule()
         let registration = registrationOperation
@@ -460,20 +539,37 @@ public actor SIPClient {
         for id in Array(records.keys) where records[id]?.endedAt == nil { prepareForRecovery(id) }
         await old?.close(); _ = try? await registration?.value
         try Task.checkCancellation()
-        try await register(forceRefresh: true)
+        guard registrationIntent == intent else { throw CancellationError() }
+        if registrationDesired { try await changeRegistration(enabled: true, forceRefresh: true) }
+        else { try await connect() }
     }
 
     private func performRegistration(expires: Int) async throws -> Int {
         guard (0...86_400).contains(expires) else { throw SIPKitError.invalidState("Invalid registration expiry") }
+        let operation = registrationOperationID
         var desired = expires, authorization: [String: String] = [:], nonces: [String: UInt32] = [:]
-        for _ in 0..<4 {
+        var attempts = 0
+        while attempts < 4 {
+            attempts += 1
             registrationCSeq &+= 1
             var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID, cseq: registrationCSeq,
                 from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
-            let localContact = try contact()
-            request["Expires"] = String(desired); request["Contact"] = localContact + ";expires=\(desired)"
+            let localContact = try contact(), now = ContinuousClock.now
+            registrationContacts = registrationContacts.filter { $0.value > now }
+            var removals = registrationContacts.keys.sorted()
+            request["Expires"] = String(desired); request["Contact"] = nil
+            if desired > 0 {
+                removals.removeAll { $0 == localContact }
+                request["Contact"] = localContact + ";expires=\(desired)"
+                let expiry = now.advanced(by: .seconds(desired))
+                registrationContacts[localContact] = max(registrationContacts[localContact] ?? expiry, expiry)
+            } else if removals.isEmpty { removals = [localContact] }
+            for previous in removals.prefix(32) {
+                request.headers.append(.init("Contact", previous + ";expires=0"))
+            }
             for (name, value) in authorization { request[name] = value }
             let response = try await transact(request)
+            guard registrationOperationID == operation, !Task.isCancelled else { throw CancellationError() }
             lastRegistrationStatus = response.status ?? 0
             if response.status == 401 || response.status == 407 {
                 let proxy = response.status == 407
@@ -485,6 +581,11 @@ public actor SIPClient {
             }
             if desired > 0, response.status == 423, let minimum = response["Min-Expires"].flatMap(Int.init), minimum > desired, minimum <= 86_400 { desired = minimum; continue }
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
+            for removed in removals.prefix(32) { registrationContacts.removeValue(forKey: removed) }
+            if removals.count > 32 {
+                attempts = 0; authorization.removeAll()
+                continue
+            }
             if desired == 0 { return 0 }
             let binding = try Self.addressURI(localContact)
             let ownContact = response.values(for: "Contact").flatMap(Self.headerList).first { value in
@@ -496,6 +597,7 @@ public actor SIPClient {
             let contactExpires = ownContact.flatMap { Self.parameter("expires", in: $0) }.flatMap(Int.init)
             let negotiated = contactExpires ?? response["Expires"].flatMap(Int.init) ?? desired
             guard negotiated > 0, negotiated <= 86_400 else { throw SIPKitError.invalidMessage("Invalid registration expiry") }
+            registrationContacts[localContact] = ContinuousClock.now.advanced(by: .seconds(negotiated))
             return negotiated
         }
         throw SIPKitError.authentication("Registration challenge limit exceeded")
@@ -523,19 +625,19 @@ public actor SIPClient {
                     retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: "INVITE", uri: next.target, nonceCount: UInt32(attempt + 1))
                     next.invite = retry
                     next.receivedProvisional = false; next.cancelSent = false
-                    next.remoteSDP = nil; next.codec = nil
+                    next.remoteSDP = nil; next.codec = nil; next.earlyAnswers.removeAll()
                     records[id] = next; continue
                 }
                 guard (200...299).contains(status) else { throw Self.responseError(response) }
-                guard let to = response["To"], Self.parameter("tag", in: to) != nil,
-                      let contact = response["Contact"], var dialog = records[id] else { throw SIPKitError.invalidMessage("Missing dialog target or tag") }
-                dialog.remoteHeader = to; dialog.target = try Self.addressURI(contact)
-                dialog.routes = try response.values(for: "Record-Route").flatMap(Self.headerList).reversed().map(Self.addressURI)
+                guard let record = records[id], let key = AnswerKey(response) else { throw SIPKitError.invalidMessage("Missing dialog tag") }
+                var dialog = try answeredDialog(record, response: response)
+                let early = dialog.earlyAnswers[key.remoteTag]
+                dialog.earlyAnswers.removeAll()
                 dialog.established = true; records[id] = dialog
-                try await sendDialogACK(id, cseq: response.cseq!.number)
+                try await sendDialogACK(response, dialog: dialog)
                 guard records[id]?.endedAt == nil else { return }
                 let remote: SessionDescription
-                if response.body.isEmpty, let early = records[id]?.remoteSDP { remote = early }
+                if response.body.isEmpty, let early { remote = early }
                 else { remote = try Self.sdp(in: response) }
                 guard let offered = dialog.localSDP else { throw SIPKitError.invalidState("Missing local offer") }
                 let media = try AudioSDP.validateAnswer(remote, to: offered, codecs: account.codecs)
@@ -546,13 +648,15 @@ public actor SIPClient {
             }
         } catch {
             let cancelled = records[id]?.cancelRequested == true
-            if records[id]?.established == true, records[id]?.endedAt == nil { _ = try? await requestInDialog("BYE", id: id) }
-            else if records[id]?.endedAt == nil, records[id]?.receivedProvisional == true {
+            guard records[id]?.endedAt == nil else { return }
+            let established = records[id]?.established == true
+            if !established, error as? SIPKitError == .timedOut, records[id]?.receivedProvisional == true {
                 records[id]?.cancelRequested = true
                 Task { await self.cancelInvite(id) }
             }
             if cancelled { finish(id, reason: .cancelled) }
             else { finish(id, reason: .failure(String(describing: error))) }
+            if established { _ = try? await requestInDialog("BYE", id: id, allowEnded: true) }
         }
     }
 
@@ -572,14 +676,24 @@ public actor SIPClient {
     }
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,
                                  allowEnded: Bool = false) async throws -> SIPMessage {
-        var authorization: [String: String] = [:]
-        for attempt in 0..<3 {
+        let response = try await authenticatedRequest(method, callID: id) {
             guard var record = records[id], record.endedAt == nil || allowEnded else { throw SIPKitError.invalidState("Dialog ended") }
             record.localCSeq &+= 1; records[id] = record
             var request = try dialogRequest(method, record: record, cseq: record.localCSeq)
             if let description { request.body = try description.encoded(); request["Content-Type"] = "application/sdp" }
+            return request
+        }
+        if let contact = response["Contact"], method == "INVITE", let status = response.status, (200...299).contains(status) {
+            records[id]?.target = try Self.addressURI(contact)
+        }
+        return response
+    }
+    private func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> SIPMessage {
+        var authorization: [String: String] = [:]
+        for attempt in 0..<3 {
+            var request = try make()
             for (name, value) in authorization { request[name] = value }
-            let response = try await transact(request, callID: id)
+            let response = try await transact(request, callID: callID)
             if method == "INVITE", let status = response.status, status >= 300 { try await sendFailureACK(request: request, response: response) }
             if response.status == 401 || response.status == 407 {
                 let proxy = response.status == 407
@@ -587,9 +701,6 @@ public actor SIPClient {
                 guard case .request(_, let uri) = request.startLine else { throw SIPKitError.invalidState("Missing request URI") }
                 authorization[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: method, uri: uri, nonceCount: UInt32(attempt + 1))
                 continue
-            }
-            if let contact = response["Contact"], method == "INVITE", let status = response.status, (200...299).contains(status) {
-                records[id]?.target = try Self.addressURI(contact)
             }
             return response
         }
@@ -605,9 +716,11 @@ public actor SIPClient {
         for route in routes { request.headers.append(.init("Route", "<\(route)>")) }
         return request
     }
-    private func sendDialogACK(_ id: UUID, cseq: UInt32) async throws {
-        guard let record = records[id], let transport else { throw SIPKitError.invalidState("No ACK dialog") }
-        try await sendWithDeadline(dialogRequest("ACK", record: record, cseq: cseq), over: transport)
+    private func sendDialogACK(_ response: SIPMessage, dialog: Dialog) async throws {
+        guard let key = AnswerKey(response), let sequence = response.cseq, let transport else { throw SIPKitError.invalidState("No ACK dialog") }
+        let ack = try dialogRequest("ACK", record: dialog, cseq: sequence.number)
+        acknowledgements[key] = (.sent(ack), .now + .seconds(64))
+        try await sendWithDeadline(ack, over: transport)
     }
     private func sendFailureACK(request: SIPMessage, response: SIPMessage) async throws {
         guard case .request(_, let uri) = request.startLine, let sequence = request.cseq, let transport else { return }
@@ -665,8 +778,8 @@ public actor SIPClient {
     }
 
     private func transact(_ request: SIPMessage, callID: UUID? = nil) async throws -> SIPMessage {
-        guard let key = Self.transactionKey(request), let transport else { throw SIPKitError.invalidState("Missing transaction or transport") }
-        let timeout = account.transactionTimeout
+        guard let key = Self.transactionKey(request), transport != nil else { throw SIPKitError.invalidState("Missing transaction or transport") }
+        let timeout = account.transactionTimeout, generation = connectionGeneration
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -675,19 +788,23 @@ public actor SIPClient {
                     await self?.complete(key, result: .failure(SIPKitError.timedOut))
                 }
                 pending[key] = Transaction(request: request, continuation: continuation, deadline: deadline, callID: callID)
-                Task { [weak self] in
-                    guard await self?.transactionIsPending(key) == true else { return }
-                    do { try await transport.send(request) }
-                    catch { await self?.complete(key, result: .failure(error)) }
-                }
+                Task { [weak self] in await self?.writeTransaction(key, generation: generation) }
             }
         } onCancel: { [weak self] in Task { await self?.complete(key, result: .failure(CancellationError())) } }
     }
     private func complete(_ key: String, result: Result<SIPMessage, Error>) {
         guard let transaction = pending.removeValue(forKey: key) else { return }
+        if case .failure = result, transaction.request.method == "INVITE", let id = transaction.callID,
+           let answer = AnswerKey(transaction.request), let dialog = records[id] {
+            acknowledgements[answer] = (.awaitingLateAnswer(call: id, target: dialog.target), .now + .seconds(64))
+        }
         transaction.deadline.cancel(); transaction.continuation.resume(with: result)
     }
-    private func transactionIsPending(_ key: String) -> Bool { pending[key] != nil }
+    private func writeTransaction(_ key: String, generation: UUID) async {
+        guard connectionGeneration == generation, let request = pending[key]?.request, let transport else { return }
+        do { try await sendWithDeadline(request, over: transport) }
+        catch { complete(key, result: .failure(error)) }
+    }
     private func failTransactions(_ error: Error) {
         for key in Array(pending.keys) { complete(key, result: .failure(error)) }
     }
@@ -697,7 +814,10 @@ public actor SIPClient {
         if let status = message.status {
             guard let key = Self.transactionKey(message) else { return }
             if var transaction = pending[key] {
-                guard message["Call-ID"] == transaction.request["Call-ID"], message.cseq?.number == transaction.request.cseq?.number else { return }
+                let localTag = Self.parameter("tag", in: transaction.request["From"] ?? "")
+                guard Self.parameter("tag", in: message["From"] ?? "") == localTag else { return }
+                if let remoteTag = Self.parameter("tag", in: transaction.request["To"] ?? ""),
+                   Self.parameter("tag", in: message["To"] ?? "") != remoteTag { return }
                 if status < 200 {
                     if let id = transaction.callID, transaction.request.method == "INVITE" {
                         if records[id]?.receivedProvisional == false, records[id]?.established == false {
@@ -713,26 +833,42 @@ public actor SIPClient {
                         if status >= 180, records[id]?.cancelRequested != true, records[id]?.established == false {
                             records[id]?.call.phase = .ringing
                             if let call = records[id]?.call { emit(.callChanged(call)) }
-                            if !message.body.isEmpty,
+                            if let tag = Self.parameter("tag", in: message["To"] ?? ""), !message.body.isEmpty,
                                Self.hasSDPContentType(message),
                                let local = records[id]?.localSDP,
                                let early = try? SessionDescription(data: message.body),
                                let media = try? AudioSDP.validateAnswer(early, to: local, codecs: account.codecs) {
-                                records[id]?.remoteSDP = early
+                                if let answers = records[id]?.earlyAnswers, answers[tag] != nil || answers.count < 16 {
+                                    records[id]?.earlyAnswers[tag] = early
+                                }
                                 publishMedia(early, accepted: media, id: id)
                             }
                         }
                         if records[id]?.cancelRequested == true { Task { await self.cancelInvite(id) } }
                     }
-                } else { complete(key, result: .success(message)) }
-            } else if (200...299).contains(status), message.cseq?.method == "INVITE",
-                      let id = records.first(where: { $0.value.call.dialogID == message["Call-ID"] && $0.value.call.outgoing })?.key {
-                guard let record = records[id],
-                      Self.parameter("tag", in: message["From"] ?? "") == Self.parameter("tag", in: record.localHeader) else { return }
-                if record.endedAt != nil, Self.transactionKey(record.invite) == key {
-                    try? await closeLateAnswer(message, id: id)
-                } else if let tag = Self.parameter("tag", in: message["To"] ?? ""), tag == Self.parameter("tag", in: record.remoteHeader) {
-                    try? await sendDialogACK(id, cseq: message.cseq!.number)
+                } else {
+                    if status < 300, let id = transaction.callID, transaction.request.method == "INVITE",
+                       records[id]?.established == false {
+                        records[id]?.selectedInitialTag = Self.parameter("tag", in: message["To"] ?? "")
+                    }
+                    complete(key, result: .success(message))
+                }
+            } else if (200...299).contains(status), message.cseq?.method == "INVITE", let answer = AnswerKey(message) {
+                if let saved = acknowledgements[answer], let transport {
+                    switch saved.ack {
+                    case .sent(let ack):
+                        try? await sendWithDeadline(ack, over: transport)
+                    case .awaitingLateAnswer(let id, let priorTarget):
+                        if var dialog = records[id] {
+                            dialog.target = message["Contact"].flatMap { try? Self.addressURI($0) } ?? priorTarget
+                            try? await sendDialogACK(message, dialog: dialog)
+                        }
+                    }
+                } else if let dialog = records.values.first(where: {
+                    $0.call.outgoing && $0.call.dialogID == message["Call-ID"] && Self.transactionKey($0.invite) == key &&
+                    Self.parameter("tag", in: $0.localHeader) == answer.localTag
+                }), dialog.endedAt != nil || dialog.selectedInitialTag != answer.remoteTag {
+                    try? await closeUnselectedAnswer(message, original: dialog)
                 }
             }
             return
@@ -772,22 +908,22 @@ public actor SIPClient {
             case "CANCEL":
                 let original = records.first { _, value in
                     value.call.dialogID == sipID && value.invite.cseq?.number == sequence.number
-                        && Self.parameter("branch", in: value.invite["Via"] ?? "") == Self.parameter("branch", in: message["Via"] ?? "")
+                        && Self.topViaBranch(value.invite) == Self.topViaBranch(message)
                 }
                 guard let (id, record) = original, !record.call.outgoing else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
                 let pendingInvite = [.incoming, .ringing].contains(record.call.phase)
-                if pendingInvite { records[id]?.call.phase = .ending }
                 let elsewhere = message.values(for: "Reason").contains { Self.parameter("cause", in: $0) == "200" }
-                defer { if pendingInvite { finish(id, reason: elsewhere ? .answeredElsewhere : .cancelled) } }
-                try await respond(to: message, code: 200, reason: "OK")
+                if pendingInvite { finish(id, reason: elsewhere ? .answeredElsewhere : .cancelled) }
+                _ = try? await respond(to: message, code: 200, reason: "OK", to: record.localHeader)
                 if pendingInvite {
-                    try await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
+                    _ = try? await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
                 }
             case "BYE":
                 guard let id = matched, var record = records[id], record.endedAt == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
                 guard sequence.number > record.remoteCSeq else { try await respond(to: message, code: 500, reason: "CSeq Out Of Order"); return }
                 record.remoteCSeq = sequence.number; records[id] = record
-                try await respond(to: message, code: 200, reason: "OK"); finish(id, reason: .remote)
+                finish(id, reason: .remote)
+                _ = try? await respond(to: message, code: 200, reason: "OK")
             default: try await respond(to: message, code: 405, reason: "Method Not Allowed")
             }
         } catch {
@@ -847,6 +983,9 @@ public actor SIPClient {
         var response = SIPMessage(.response(status: code, reason: reason))
         response.headers = request.headers.filter { ["via", "from", "to", "call-id", "cseq", "record-route"].contains(SIPHeader.canonical($0.name)) }
         if let to { response["To"] = to }
+        else if code > 100, let address = response["To"], Self.parameter("tag", in: address) == nil {
+            response["To"] = address + ";tag=" + UUID().uuidString
+        }
         if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
         response["User-Agent"] = account.userAgent; response["Allow"] = "INVITE, ACK, CANCEL, BYE, OPTIONS"
         if code >= 200, request.method == "INVITE", code < 300 { response["Contact"] = try contact() }
@@ -854,10 +993,13 @@ public actor SIPClient {
         guard let transport else { throw SIPKitError.transport("No active SIP transport") }
         let key = Self.transactionKey(request)
         let generation = connectionGeneration
-        if let key { serverCache[key] = CachedResponse(message: response, expires: Date().addingTimeInterval(64)) }
+        if let key { serverCache[key] = CachedResponse(message: response, expires: .now + .seconds(64)) }
         do { try await sendWithDeadline(response, over: transport) }
         catch {
-            if connectionGeneration == generation, let key, serverCache[key]?.message == response { serverCache.removeValue(forKey: key) }
+            let terminalDecision = request.method == "BYE" || request.method == "CANCEL" || (request.method == "INVITE" && code >= 300)
+            if !terminalDecision, connectionGeneration == generation, let key, serverCache[key]?.message == response {
+                serverCache.removeValue(forKey: key)
+            }
             throw error
         }
         guard connectionGeneration == generation else { throw CancellationError() }
@@ -867,10 +1009,11 @@ public actor SIPClient {
         guard records[id]?.endedAt == nil, let sequence = records[id]?.awaitingACK else { return }
         records[id]?.answerTimer?.cancel()
         records[id]?.answerTimer = Task { [weak self] in
-            var elapsed = 0.0, interval = 0.5
-            while elapsed < 32 {
-                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-                elapsed += interval
+            let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(32))
+            var interval = 0.5
+            while clock.now < deadline {
+                do { try await clock.sleep(until: min(clock.now.advanced(by: .seconds(interval)), deadline)) } catch { return }
+                guard clock.now < deadline else { break }
                 guard await self?.retransmitAnswer(id, sequence: sequence) == true else { return }
                 interval = min(4, interval * 2)
             }
@@ -885,12 +1028,12 @@ public actor SIPClient {
     private func retransmitAnswer(_ id: UUID, sequence: UInt32?) async -> Bool {
         guard let record = records[id], record.endedAt == nil, record.awaitingACK == sequence, let response = record.answerResponse else { return false }
         guard let transport else { return false }
-        do { try await sendWithDeadline(response, over: transport); return true }
-        catch { return false }
+        try? await sendWithDeadline(response, over: transport)
+        return records[id]?.awaitingACK == sequence && records[id]?.endedAt == nil
     }
     private func finish(_ id: UUID, reason: SIPCallEndReason) {
         guard var record = records[id], record.endedAt == nil else { return }
-        record.answerTimer?.cancel(); record.answerTimer = nil; record.endedAt = Date()
+        record.answerTimer?.cancel(); record.answerTimer = nil; record.endedAt = .now
         record.recoveryDeadline?.cancel(); record.recoveryDeadline = nil
         if case .failure = reason, record.call.lastStatus < 300 { record.call.lastStatus = 503 }
         record.awaitingACK = nil; record.answerResponse = nil
@@ -901,17 +1044,27 @@ public actor SIPClient {
             complete(key, result: .failure(CancellationError()))
         }
     }
-    /// An INVITE can succeed after its local deadline/CANCEL. Close that remote dialog
-    /// without publishing an active call or reviving an ended application handle.
-    private func closeLateAnswer(_ response: SIPMessage, id: UUID) async throws {
-        guard var record = records[id], let to = response["To"], Self.parameter("tag", in: to) != nil,
-              let contact = response["Contact"] else { return }
+    private func answeredDialog(_ original: Dialog, response: SIPMessage) throws -> Dialog {
+        guard let to = response["To"], let contact = response["Contact"] else { throw SIPKitError.invalidMessage("Missing dialog target") }
+        var record = original
         record.remoteHeader = to; record.target = try Self.addressURI(contact)
         record.routes = try response.values(for: "Record-Route").flatMap(Self.headerList).reversed().map(Self.addressURI)
-        let sendBYE = !record.lateBYESent
-        record.lateBYESent = true; records[id] = record
-        try await sendDialogACK(id, cseq: response.cseq!.number)
-        if sendBYE { Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) } }
+        return record
+    }
+    /// Each answering branch creates its own dialog, even after local cancellation.
+    private func closeUnselectedAnswer(_ response: SIPMessage, original: Dialog) async throws {
+        let fork = try answeredDialog(original, response: response)
+        guard let sequence = response.cseq?.number else { return }
+        let generation = connectionGeneration
+        try? await sendDialogACK(response, dialog: fork)
+        Task {
+            var cseq = sequence
+            _ = try? await authenticatedRequest("BYE", callID: nil) {
+                guard connectionGeneration == generation else { throw CancellationError() }
+                cseq &+= 1
+                return try dialogRequest("BYE", record: fork, cseq: cseq)
+            }
+        }
     }
     private func connectionLost(_ reason: String, generation: UUID) async {
         guard generation == connectionGeneration else { return }
@@ -941,22 +1094,36 @@ public actor SIPClient {
         guard records[id]?.call.phase == .recovering else { return }
         finish(id, reason: .failure("Connection recovery timed out"))
     }
+    private func requireEventStream() throws {
+        guard !eventsClosed else { throw SIPKitError.invalidState("The SIP event stream overflowed. Create a new client.") }
+    }
     private func emit(_ event: SIPEvent) {
         if case .registration(let state) = event { registrationState = state }
+        guard !eventsClosed else { return }
         if case .dropped = eventContinuation.yield(event) {
+            eventsClosed = true
+            setRegistrationIntent(false)
+            cancelRegistrationSchedule()
             eventContinuation.finish()
-            let generation = connectionGeneration
-            Task { await self.connectionLost("Event consumer overflow", generation: generation) }
+            Task { await self.disconnect() }
         }
     }
     private func prune() {
-        let now = Date(); serverCache = serverCache.filter { $0.value.expires > now }
-        cancelledDials = cancelledDials.filter { now.timeIntervalSince($0.value) < 64 }
+        let now = ContinuousClock.now
+        serverCache = serverCache.filter { $0.value.expires > now }
+        acknowledgements = acknowledgements.filter { $0.value.expires > now }
+        if acknowledgements.count >= 1024, let oldest = acknowledgements.min(by: { $0.value.expires < $1.value.expires })?.key {
+            acknowledgements.removeValue(forKey: oldest)
+        }
+        let cutoff = now - .seconds(64)
+        cancelledDials = cancelledDials.filter { $0.value > cutoff }
         if cancelledDials.count > 1024, let oldest = cancelledDials.min(by: { $0.value < $1.value })?.key {
             cancelledDials.removeValue(forKey: oldest)
         }
-        records = records.filter { $0.value.endedAt.map { now.timeIntervalSince($0) < 64 } ?? true }
-        if serverCache.count > 1024 { serverCache.removeAll() }
+        records = records.filter { $0.value.endedAt.map { $0 > cutoff } ?? true }
+        if serverCache.count >= 1024, let oldest = serverCache.min(by: { $0.value.expires < $1.value.expires })?.key {
+            serverCache.removeValue(forKey: oldest)
+        }
     }
     private static func hasSDPContentType(_ message: SIPMessage) -> Bool {
         message["Content-Type"]?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "application/sdp"
@@ -983,9 +1150,13 @@ public actor SIPClient {
     }
     private static func bracket(_ address: String) -> String { address.contains(":") ? "[\(address)]" : address }
     private static func transactionKey(_ message: SIPMessage) -> String? {
-        guard let via = message["Via"], let branch = parameter("branch", in: via), branch.hasPrefix("z9hG4bK"),
+        guard let branch = topViaBranch(message), branch.hasPrefix("z9hG4bK"),
               let cseq = message.cseq, let callID = message["Call-ID"] else { return nil }
         return branch + ":" + cseq.method + ":" + String(cseq.number) + ":" + callID
+    }
+    private static func topViaBranch(_ message: SIPMessage) -> String? {
+        guard let value = message["Via"], let first = headerList(value).first else { return nil }
+        return parameter("branch", in: first)
     }
     static func parameter(_ name: String, in value: String) -> String? {
         var quoted = false, angle = 0, escaped = false, sections: [String] = [], current = ""

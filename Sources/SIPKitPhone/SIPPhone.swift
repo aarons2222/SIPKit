@@ -27,8 +27,10 @@ public final class SIPPhone {
     private var recovery: Task<Void, Error>?
     private var recoveryID = UUID()
     private var answers: [UUID: Task<Void, Error>] = [:]
+    private var keypad: [UUID: [(id: UUID, task: Task<Void, Error>)]] = [:]
     private var audioActive = false
     private var focusChanging = false
+    private var pendingFocusRestore: (attempt: UUID, previous: UUID)?
     private var callSetupActive = false
     private var eventsClosed = false
     #if os(iOS)
@@ -68,15 +70,18 @@ public final class SIPPhone {
         callSetupActive = true; defer { callSetupActive = false }
         guard media[id] == nil else { throw SIPKitError.invalidState("Call handle is already in use") }
         try await register()
+        guard await client.calls.count < 2 else { throw SIPKitError.invalidState("Call limit reached") }
         let uri = try SIPURI(destination), previous = focusedCallID
         let heldPrevious = try await holdPrevious(except: id)
         do {
             let session = try RTPAudioSession(ipv6: true); media[id] = session
             let offer = try await client.audioOffer(port: session.localPort)
             focusedCallID = id
+            if heldPrevious, let previous { pendingFocusRestore = (id, previous) }
             _ = try await client.dial(uri, offer: offer, id: id)
             return id
         } catch {
+            if pendingFocusRestore?.attempt == id { pendingFocusRestore = nil }
             if let session = media.removeValue(forKey: id) { await session.stop() }
             focusedCallID = previous
             if heldPrevious, let previous { try? await client.setHeld(false, callID: previous) }
@@ -103,8 +108,10 @@ public final class SIPPhone {
             let session = try media[id] ?? RTPAudioSession(ipv6: true); media[id] = session
             let answer = try await client.audioAnswer(id, port: session.localPort)
             focusedCallID = id
+            if heldPrevious, let previous { pendingFocusRestore = (id, previous) }
             try await client.answer(id, description: answer)
         } catch {
+            if pendingFocusRestore?.attempt == id { pendingFocusRestore = nil }
             focusedCallID = previous
             if heldPrevious, let previous { try? await client.setHeld(false, callID: previous) }
             if let session = media.removeValue(forKey: id) { await session.stop() }
@@ -112,8 +119,12 @@ public final class SIPPhone {
         }
     }
     public func reject(_ id: UUID, status: Int = 486) async throws { try await client.reject(id, status: status) }
-    public func hangUp(_ id: UUID) async throws { try await client.hangUp(id) }
+    public func hangUp(_ id: UUID) async throws {
+        cancelKeypad(id); ready.remove(id); refreshAudio()
+        try await client.hangUp(id)
+    }
     public func setHeld(_ held: Bool, callID id: UUID) async throws {
+        if pendingFocusRestore?.previous == id { pendingFocusRestore = nil }
         try await client.setHeld(held, callID: id)
         calls = await client.calls; refreshAudio()
     }
@@ -123,8 +134,25 @@ public final class SIPPhone {
         session.muteState.setMuted(muted)
     }
     public func sendDTMF(_ digits: String, callID id: UUID) async throws {
-        guard let session = media[id] else { throw SIPKitError.invalidState("No media for this call") }
-        try await session.sendDTMFSequence(digits)
+        guard let session = media[id], ready.contains(id), calls.contains(where: { $0.id == id && !$0.localHeld }) else {
+            throw SIPKitError.invalidState("No active media for this call")
+        }
+        guard (keypad[id]?.count ?? 0) < 32 else { throw SIPKitError.invalidState("The call's keypad queue is full") }
+        let token = UUID(), previous = keypad[id]?.last?.task
+        let task = Task {
+            _ = await previous?.result
+            try Task.checkCancellation()
+            try await session.sendDTMFSequence(digits)
+        }
+        keypad[id, default: []].append((token, task))
+        defer {
+            keypad[id]?.removeAll { $0.id == token }
+            if keypad[id]?.isEmpty == true { keypad[id] = nil }
+        }
+        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+    private func cancelKeypad(_ id: UUID) {
+        for entry in keypad.removeValue(forKey: id) ?? [] { entry.task.cancel() }
     }
     /// Hold the old call, resume the selected call, and move audio after both succeed.
     public func focusCall(_ id: UUID) async throws {
@@ -136,10 +164,16 @@ public final class SIPPhone {
         let previous = focusedCallID, heldPrevious = try await holdPrevious(except: id)
         do {
             try await client.setHeld(false, callID: id)
-            focusedCallID = id; calls = await client.calls; refreshAudio()
+            calls = await client.calls
+            guard calls.contains(where: { $0.id == id && $0.phase == .active && !$0.localHeld }) else {
+                throw SIPKitError.invalidState("The selected call ended during the focus change")
+            }
+            focusedCallID = id; pendingFocusRestore = nil; refreshAudio()
         } catch {
             if heldPrevious, let previous { try? await client.setHeld(false, callID: previous) }
-            focusedCallID = previous; calls = await client.calls; refreshAudio(); throw error
+            calls = await client.calls
+            focusedCallID = calls.first(where: { $0.id == previous })?.id
+            refreshAudio(); throw error
         }
     }
     public func prepareAudio() throws { try audio.prepare() }
@@ -163,7 +197,8 @@ public final class SIPPhone {
 
     public func disconnect() async {
         recoveryID = UUID(); recovery?.cancel(); recovery = nil
-        audioDidDeactivate(); focusedCallID = nil
+        audioDidDeactivate(); focusedCallID = nil; pendingFocusRestore = nil
+        for id in Array(keypad.keys) { cancelKeypad(id) }
         #if os(iOS)
         audio.reset()
         #else
@@ -208,6 +243,7 @@ public final class SIPPhone {
         let previous = media[id]
         let muteState = previous?.muteState ?? AudioMuteState(muted: mutedCalls.contains(id))
         let replacement = try RTPAudioSession(ipv6: true, muteState: muteState)
+        cancelKeypad(id)
         media[id] = replacement; ready.remove(id); refreshAudio()
         description.address = address; description.version &+= 1
         for index in description.media.indices where description.media[index].kind == "audio" && description.media[index].port != 0 {
@@ -232,14 +268,32 @@ public final class SIPPhone {
         switch event {
         case .callChanged(let call):
             calls = await client.calls
+            if call.localHeld || [.recovering, .ending, .ended, .failed].contains(call.phase) { cancelKeypad(call.id) }
+            if call.phase == .recovering { ready.remove(call.id) }
+            if call.phase == .active, pendingFocusRestore?.attempt == call.id { pendingFocusRestore = nil }
             if [.ended, .failed].contains(call.phase) {
                 mutedCalls.remove(call.id); ready.remove(call.id)
-                if let session = media.removeValue(forKey: call.id) { await session.stop() }
+                let restore = pendingFocusRestore?.attempt == call.id && focusedCallID == call.id ? pendingFocusRestore?.previous : nil
+                if pendingFocusRestore?.previous == call.id || (pendingFocusRestore?.attempt == call.id && restore == nil) {
+                    pendingFocusRestore = nil
+                }
                 if focusedCallID == call.id { focusedCallID = nil }
+                refreshAudio()
+                if let session = media.removeValue(forKey: call.id) { await session.stop() }
+                if let restore {
+                    Task { [weak self] in
+                        guard let self, self.focusedCallID == nil, self.pendingFocusRestore?.attempt == call.id else { return }
+                        self.pendingFocusRestore = nil
+                        try? await self.focusCall(restore)
+                    }
+                }
+            } else {
+                refreshAudio()
             }
-            refreshAudio()
         case .remoteMedia(let id, let description):
             guard let session = media[id] else { break }
+            calls = await client.calls
+            guard calls.contains(where: { $0.id == id && [.ringing, .connecting, .active].contains($0.phase) }) else { break }
             do {
                 try await session.start(remote: AudioSDP.parameters(in: description))
                 if media[id] === session { ready.insert(id); refreshAudio() }
@@ -252,7 +306,9 @@ public final class SIPPhone {
     }
     private func refreshAudio() {
         let selected = focusedCallID.flatMap { id -> RTPAudioSession? in
-            guard ready.contains(id), !calls.contains(where: { $0.id == id && $0.localHeld }) else { return nil }
+            guard ready.contains(id), calls.contains(where: {
+                $0.id == id && !$0.localHeld && [.ringing, .connecting, .active].contains($0.phase)
+            }) else { return nil }
             return media[id]
         }
         do {
@@ -267,6 +323,7 @@ public final class SIPPhone {
     }
     deinit {
         observer?.cancel(); continuation.finish()
+        for entries in keypad.values { for entry in entries { entry.task.cancel() } }
         let client = client, sessions = Array(media.values)
         Task { for session in sessions { await session.stop() }; await client.disconnect() }
     }

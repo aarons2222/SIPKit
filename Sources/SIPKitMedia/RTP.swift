@@ -64,6 +64,7 @@ public struct RTPJitterBuffer: Sendable {
     private var expected: UInt32?
     private var source: UInt32?
     private var latestSequence: UInt16?
+    private var refillAfter: UInt16?
     private var started = false
     private var losses = 0
     private var discontinuity: (packet: RTPPacket, samples: Int)?
@@ -78,6 +79,7 @@ public struct RTPJitterBuffer: Sendable {
         guard frameSamples > 0, frameSamples <= Int(clockRate) * 120 / 1000 else { return }
         // A new SSRC requires an explicit reset by the session; never mix senders.
         if let source, source != packet.ssrc { return }
+        if let refillAfter, Int16(bitPattern: packet.sequenceNumber &- refillAfter) <= 0 { return }
         source = packet.ssrc
         if expected == nil { expected = packet.timestamp }
         guard let expected else { return }
@@ -116,14 +118,22 @@ public struct RTPJitterBuffer: Sendable {
         guard let expected else { return .waiting }
         if !started {
             guard packets.count >= prefetchPackets else { return .waiting }
-            started = true
+            started = true; refillAfter = nil
         }
         if let item = packets.removeValue(forKey: expected) {
-            losses = 0; lastFrameSamples = item.samples; self.expected = expected &+ UInt32(item.samples); return .packet(item.packet)
+            losses = 0; lastFrameSamples = item.samples
+            let next = expected &+ UInt32(item.samples)
+            self.expected = next
+            for timestamp in packets.keys where Int32(bitPattern: timestamp &- next) < 0 {
+                packets.removeValue(forKey: timestamp)
+            }
+            return .packet(item.packet)
         }
         losses += 1
         if losses >= prefetchPackets && packets.isEmpty {
-            reset()
+            // Prefetch again after starvation without replaying audio from the previous burst.
+            self.expected = nil; refillAfter = latestSequence
+            started = false; discontinuity = nil; losses = 0
         } else {
             let next = expected &+ UInt32(lastFrameSamples)
             // A changed packet duration can put the next received frame inside this gap.
@@ -135,7 +145,7 @@ public struct RTPJitterBuffer: Sendable {
     public var nextPacket: RTPPacket? { expected.flatMap { packets[$0]?.packet } }
     public mutating func reset() {
         packets.removeAll(keepingCapacity: true)
-        expected = nil; source = nil; latestSequence = nil; discontinuity = nil; started = false; losses = 0
+        expected = nil; source = nil; latestSequence = nil; refillAfter = nil; discontinuity = nil; started = false; losses = 0
         lastFrameSamples = Int(clockRate / 50)
     }
 }
