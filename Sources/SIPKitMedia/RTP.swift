@@ -63,6 +63,7 @@ public struct RTPJitterBuffer: Sendable {
     private var packets: [UInt32: (packet: RTPPacket, samples: Int)] = [:]
     private var expected: UInt32?
     private var source: UInt32?
+    private var latestSequence: UInt16?
     private var started = false
     private var losses = 0
     private var discontinuity: (packet: RTPPacket, samples: Int)?
@@ -83,6 +84,10 @@ public struct RTPJitterBuffer: Sendable {
         let distance = Int32(bitPattern: packet.timestamp &- expected)
         let frame = Int(clockRate / 50)
         if distance < -Int32(prefetchPackets * frame) || distance >= Int32(capacity * frame) {
+            if started, let latestSequence,
+               Int16(bitPattern: packet.sequenceNumber &- latestSequence) <= 0 {
+                return
+            }
             // A sender can skip timestamps during silence. Confirm a new timeline with two
             // consecutive packets so a single delayed packet cannot reset playout.
             if let prior = discontinuity, prior.packet.sequenceNumber &+ 1 == packet.sequenceNumber,
@@ -99,6 +104,13 @@ public struct RTPJitterBuffer: Sendable {
         discontinuity = nil
         guard packets.count < capacity || packets[packet.timestamp] != nil else { return }
         packets[packet.timestamp] = (packet, frameSamples)
+        if let latestSequence {
+            if Int16(bitPattern: packet.sequenceNumber &- latestSequence) > 0 {
+                self.latestSequence = packet.sequenceNumber
+            }
+        } else {
+            latestSequence = packet.sequenceNumber
+        }
     }
     public mutating func pop() -> Playout {
         guard let expected else { return .waiting }
@@ -123,7 +135,7 @@ public struct RTPJitterBuffer: Sendable {
     public var nextPacket: RTPPacket? { expected.flatMap { packets[$0]?.packet } }
     public mutating func reset() {
         packets.removeAll(keepingCapacity: true)
-        expected = nil; source = nil; discontinuity = nil; started = false; losses = 0
+        expected = nil; source = nil; latestSequence = nil; discontinuity = nil; started = false; losses = 0
         lastFrameSamples = Int(clockRate / 50)
     }
 }

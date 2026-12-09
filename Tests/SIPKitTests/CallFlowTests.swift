@@ -542,3 +542,115 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         _ = try await nextCall(.ended, events: &events); await client.disconnect()
     }
 }
+
+@Test(.timeLimit(.minutes(1))) func registrationRetriesAfterATemporaryRefreshFailure() async throws {
+    var settings = try account()
+    settings.registrationLifetime = 1
+    let peer = TestTransport(), client = SIPClient(account: settings, transportFactory: { peer })
+    let registration = Task { try await client.register() }
+    let first = try await peer.next(0)
+    var success = reply(first); success["Expires"] = "1"
+    await peer.inject(success); try await registration.value
+
+    let refresh = try await peer.next(1)
+    await peer.inject(reply(refresh, status: 503))
+    let retry = try await peer.next(2)
+    #expect(retry.method == "REGISTER")
+    var recovered = reply(retry); recovered["Expires"] = "300"
+    await peer.inject(recovered)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while ContinuousClock.now < deadline {
+        if case .registered = await client.registrationState { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    guard case .registered = await client.registrationState else {
+        Issue.record("Registration did not recover"); await client.disconnect(); return
+    }
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func unregisterCancelsAScheduledRegistrationRetry() async throws {
+    var settings = try account()
+    settings.registrationLifetime = 1
+    let peer = TestTransport(), client = SIPClient(account: settings, transportFactory: { peer })
+    let registration = Task { try await client.register() }
+    var success = reply(try await peer.next(0)); success["Expires"] = "1"
+    await peer.inject(success); try await registration.value
+    let refresh = try await peer.next(1)
+    await peer.inject(reply(refresh, status: 503))
+    try await Task.sleep(for: .milliseconds(50))
+    let removal = Task { try await client.unregister() }
+    let request = try await peer.next(2)
+    #expect(request["Expires"] == "0")
+    await peer.inject(reply(request)); try await removal.value
+    try await Task.sleep(for: .milliseconds(1_200))
+    #expect(await peer.count == 3)
+    #expect(await client.registrationState == .unregistered)
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func registrationRecoversAfterTheTransportCloses() async throws {
+    let first = TestTransport(), second = TestTransport()
+    let sequence = TestTransportSequence([first, second])
+    let client = try SIPClient(account: account(), transportFactory: { sequence.next() })
+    let registration = Task { try await client.register() }
+    await first.inject(reply(try await first.next(0)))
+    try await registration.value
+    await first.failConnection()
+    let retry = try await second.next(0)
+    #expect(retry.method == "REGISTER")
+    await second.inject(reply(retry))
+    let deadline = ContinuousClock.now + .seconds(2)
+    while ContinuousClock.now < deadline {
+        if case .registered = await client.registrationState { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    guard case .registered = await client.registrationState else {
+        Issue.record("Registration did not recover after the transport closed")
+        await client.disconnect(); return
+    }
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func permanentRegistrationFailureDoesNotRetry() async throws {
+    let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+    let registration = Task { try await client.register() }
+    let request = try await peer.next(0)
+    await peer.inject(reply(request, status: 403))
+    await #expect(throws: SIPKitError.self) { try await registration.value }
+    try await Task.sleep(for: .milliseconds(1_200))
+    #expect(await peer.count == 1)
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func stalledResponseWriteClosesTheConnectionWithinTheDeadline() async throws {
+    let peer = TestTransport(), client = try SIPClient(account: account(timeout: .milliseconds(100)), transportFactory: { peer })
+    var events = client.events.makeAsyncIterator()
+    try await client.connect()
+    var options = try incoming()
+    options.startLine = .request(method: "OPTIONS", uri: try SIPURI("sip:100@example.com"))
+    options["CSeq"] = "42 OPTIONS"
+    await peer.pauseNextResponse(200)
+    await peer.inject(options)
+    _ = try await peer.next(0)
+    await peer.inject(try incoming())
+    while let event = await events.next() {
+        if case .disconnected = event { break }
+    }
+    #expect(await client.calls.isEmpty)
+    #expect(await client.localConnection == nil)
+    await peer.resumeSend()
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func incomingInviteAcceptsWhitespaceBeforeContentTypeParameters() async throws {
+    let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+    var events = client.events.makeAsyncIterator()
+    try await client.connect()
+    var invite = try incoming()
+    invite["Content-Type"] = "Application/SDP ; charset=utf-8"
+    await peer.inject(invite)
+    #expect(try await peer.next(0).status == 100)
+    #expect(try await nextCall(.incoming, events: &events).phase == .incoming)
+    await client.disconnect()
+}

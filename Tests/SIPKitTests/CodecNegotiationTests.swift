@@ -60,3 +60,54 @@ func codecOffersAndAnswersPreserveClockAndPayload(_ codec: AudioCodec) throws {
         #expect(throws: SIPKitError.self) { try AudioSDP.parameters(in: description) }
     }
 }
+
+@Test func telephoneEventsUseThePeersSupportedDigits() throws {
+    var offer = try AudioSDP.offer(address: "127.0.0.1", port: 40000, codecs: [.pcmu])
+    offer.media[0].attributes.removeAll { $0.hasPrefix("fmtp:101") }
+    offer.media[0].attributes.append("fmtp:101 0-3,5,9-11,40")
+    let offered = try AudioSDP.parameters(in: offer)
+    #expect(offered.telephoneEventCodes == [0, 1, 2, 3, 5, 9, 10, 11, 40])
+    let answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: 40002, codecs: [.pcmu])
+    #expect(answer.media[0].attributes.contains("fmtp:101 0-3,5,9-11"))
+    let accepted = try AudioSDP.validateAnswer(answer, to: offer)
+    #expect(accepted.telephoneEventCodes == [0, 1, 2, 3, 5, 9, 10, 11])
+}
+
+@Test func telephoneEventsDefaultToStandardDigitsAndRejectMalformedRanges() throws {
+    var offer = try AudioSDP.offer(address: "127.0.0.1", port: 40000, codecs: [.pcmu])
+    offer.media[0].attributes.removeAll { $0.hasPrefix("fmtp:101") }
+    #expect(try AudioSDP.parameters(in: offer).telephoneEventCodes == Set(0...15))
+    for value in ["", "5-2", "0-999", "1,,2", "abc"] {
+        var invalid = offer
+        invalid.media[0].attributes.append("fmtp:101 " + value)
+        #expect(throws: SIPKitError.self) { try AudioSDP.parameters(in: invalid) }
+    }
+}
+
+@Test func noCommonTelephoneEventsStillAllowsAudio() throws {
+    var offer = try AudioSDP.offer(address: "127.0.0.1", port: 40000, codecs: [.pcmu])
+    offer.media[0].attributes.removeAll { $0.hasPrefix("fmtp:101") }
+    offer.media[0].attributes.append("fmtp:101 32-40")
+    let answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: 40002, codecs: [.pcmu])
+    #expect(answer.media[0].formats == ["0"])
+    #expect(try AudioSDP.parameters(in: answer).telephoneEventPayloadType == nil)
+}
+
+@Test func selectsAnOfferedTelephoneEventMappingThatSupportsDigits() throws {
+    let stream = SDPMedia(kind: "audio", port: 40000, formats: ["0", "101", "102"], attributes: [
+        "rtpmap:101 telephone-event/8000", "fmtp:101 32-40",
+        "rtpmap:102 telephone-event/8000", "fmtp:102 0-9"
+    ])
+    let offer = SessionDescription(address: "127.0.0.1", media: [stream])
+    let answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: 40002, codecs: [.pcmu])
+    #expect(answer.media[0].formats == ["0", "102"])
+    #expect(try AudioSDP.validateAnswer(answer, to: offer).telephoneEventCodes == Set(0...9))
+}
+
+@Test func answerMayAdvertiseDifferentReceivedTelephoneEvents() throws {
+    let offer = try AudioSDP.offer(address: "127.0.0.1", port: 40000, codecs: [.pcmu])
+    var answer = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: 40002, codecs: [.pcmu])
+    answer.media[0].attributes.removeAll { $0.hasPrefix("fmtp:101") }
+    answer.media[0].attributes.append("fmtp:101 0-11,40")
+    #expect(try AudioSDP.validateAnswer(answer, to: offer).telephoneEventCodes.contains(40))
+}

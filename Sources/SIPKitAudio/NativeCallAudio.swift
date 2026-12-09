@@ -46,7 +46,7 @@ public final class NativeCallAudio {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
                                               channels: 1, interleaved: false) else { throw CallAudioError.invalidFormat }
-        let processor = try CaptureProcessor(input: inputFormat, output: outputFormat)
+        let processor = try CaptureProcessor(input: inputFormat, output: outputFormat, muteState: session.muteState)
         capture = processor
         engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
         engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat,
@@ -134,25 +134,29 @@ final class CaptureProcessor: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 3)
     private let converter: AVAudioConverter
     private let output: AVAudioFormat
+    private let muteState: AudioMuteState
     private var accumulated: [Float] = []
     private let lock = NSLock()
     private var closed = false
-    init(input: AVAudioFormat, output: AVAudioFormat) throws {
+    init(input: AVAudioFormat, output: AVAudioFormat, muteState: AudioMuteState = AudioMuteState()) throws {
         guard let converter = AVAudioConverter(from: input, to: output) else { throw CallAudioError.converterUnavailable }
-        self.converter = converter; self.output = output
+        self.converter = converter; self.output = output; self.muteState = muteState
         (frames, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(8))
     }
     func submit(_ buffer: AVAudioPCMBuffer) {
+        let muted = muteState.isMuted
         guard slots.wait(timeout: .now()) == .success else { return }
         guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }
         copy.frameLength = buffer.frameLength
         let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
         let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
         guard source.count == destination.count else { slots.signal(); return }
+        // Decide at capture time as well as send time, so audio recorded while muted
+        // cannot emerge from the conversion queue after the user unmutes.
         for index in source.indices {
             if let src = source[index].mData, let dst = destination[index].mData {
                 let count = min(source[index].mDataByteSize, destination[index].mDataByteSize)
-                memcpy(dst, src, Int(count))
+                if muted { memset(dst, 0, Int(count)) } else { memcpy(dst, src, Int(count)) }
             }
         }
         let captured = CapturedBuffer(value: copy)

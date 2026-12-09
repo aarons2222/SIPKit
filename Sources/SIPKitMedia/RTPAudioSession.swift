@@ -31,22 +31,23 @@ public actor RTPAudioSession {
     private var timestamp = UInt64(UInt32.random(in: .min ... .max))
     private var nextEventStart: UInt64 = 0
     private var ssrc = UInt32.random(in: 1 ... .max)
-    private var muted = false
+    package nonisolated let muteState: AudioMuteState
     private var held = false
     private var nextMarker = true
     private var dtmfActive = false
     private var dtmfSequenceActive = false
 
-    public init(ipv6: Bool = true, configuration: OpusConfiguration = .init()) throws {
-        try self.init(ipv6: ipv6, configuration: configuration, initiallyMuted: false)
-    }
-    package init(ipv6: Bool, configuration: OpusConfiguration = .init(), initiallyMuted: Bool) throws {
-        muted = initiallyMuted
+    public init(ipv6: Bool = true, configuration: OpusConfiguration = .init(),
+                muteState: AudioMuteState = AudioMuteState()) throws {
+        self.muteState = muteState
         let sockets = try Self.makeSockets(ipv6: ipv6)
         socket = sockets.0; controlSocket = sockets.1; localPort = sockets.0.localPort
         opusConfiguration = configuration
         codecConfiguration = configuration
         codec = try RTPVoiceCodec(codec: .opus, configuration: configuration)
+    }
+    package init(ipv6: Bool, configuration: OpusConfiguration = .init(), initiallyMuted: Bool) throws {
+        try self.init(ipv6: ipv6, configuration: configuration, muteState: AudioMuteState(muted: initiallyMuted))
     }
     public func start(remote: AudioMediaParameters) async throws {
         guard !stopped, !starting else { throw SIPKitError.invalidState("Media is stopped or negotiation is already in progress") }
@@ -110,14 +111,14 @@ public actor RTPAudioSession {
     }
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
     private func publish(_ frame: [Float]) { for subscriber in subscribers.values { subscriber.yield(frame) } }
-    public func setMuted(_ value: Bool) { muted = value }
+    public func setMuted(_ value: Bool) { muteState.setMuted(value) }
     public func setHeld(_ value: Bool) { held = value; nextMarker = true; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
     public func send(samples: [Float]) async throws {
         guard !starting else { return }
         guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
         guard !held, remote.direction == .sendrecv || remote.direction == .recvonly else { return }
         guard samples.count == 960 else { throw OpusError.invalidFrameSize(samples.count) }
-        let payload = try codec.encode(muted ? [Float](repeating: 0, count: 960) : samples)
+        let payload = try codec.encode(muteState.isMuted ? [Float](repeating: 0, count: 960) : samples)
         let packet = RTPPacket(payloadType: remote.payloadType, marker: nextMarker, sequenceNumber: sequence,
             timestamp: UInt32(truncatingIfNeeded: timestamp), ssrc: ssrc, payload: payload)
         sequence &+= 1; timestamp &+= UInt64(remote.codec.clockRate / 50); nextMarker = false
@@ -132,6 +133,11 @@ public actor RTPAudioSession {
         let digits = text.filter { !$0.isWhitespace }
         guard !dtmfSequenceActive, !dtmfActive, !digits.isEmpty, digits.count <= 256,
               digits.allSatisfy({ "0123456789*#ABCD".contains($0) }) else { throw SIPKitError.invalidState("Invalid or overlapping DTMF sequence") }
+        guard let remote, remote.telephoneEventPayloadType != nil,
+              digits.allSatisfy({ digit in
+                  guard let event = try? TelephoneEvent(digit: digit, ended: false, duration: 0) else { return false }
+                  return remote.telephoneEventCodes.contains(event.event)
+              }) else { throw SIPKitError.invalidState("A DTMF digit is not supported by the peer") }
         dtmfSequenceActive = true; defer { dtmfSequenceActive = false }
         let generation = mediaGeneration
         for digit in digits {
@@ -143,6 +149,10 @@ public actor RTPAudioSession {
     private func performDTMF(_ digit: Character, durationMilliseconds: Int) async throws {
         guard let remote, let payload = remote.telephoneEventPayloadType, !dtmfActive,
               (40...1000).contains(durationMilliseconds), canSendEvents else { throw SIPKitError.invalidState("DTMF is unavailable") }
+        let requested = try TelephoneEvent(digit: digit, ended: false, duration: 0)
+        guard remote.telephoneEventCodes.contains(requested.event) else {
+            throw SIPKitError.invalidState("The DTMF digit is not supported by the peer")
+        }
         dtmfActive = true
         defer { dtmfActive = false }
         let generation = mediaGeneration

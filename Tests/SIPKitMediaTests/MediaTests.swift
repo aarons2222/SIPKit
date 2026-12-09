@@ -231,3 +231,85 @@ func voiceTravelsAcrossRealRTPSocketPairs(_ codec: AudioCodec) async throws {
     let report = try #require(snapshot)
     #expect(report.cumulativeLost == 0 && report.jitter == 0)
 }
+
+@Test func latePacketsDoNotRewindJitterPlayback() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ number: UInt16) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: number, timestamp: UInt32(number) * 960, ssrc: 1, payload: Data([1]))
+    }
+    buffer.insert(packet(1)); buffer.insert(packet(2))
+    #expect(buffer.pop() == .packet(packet(1))); #expect(buffer.pop() == .packet(packet(2)))
+    for number in UInt16(3)...4 {
+        buffer.insert(packet(number))
+        #expect(buffer.pop() == .packet(packet(number)))
+    }
+    buffer.insert(packet(1)); buffer.insert(packet(2))
+    buffer.insert(packet(5))
+    #expect(buffer.pop() == .packet(packet(5)))
+}
+
+@Test func jitterAcceptsANewTimelineAcrossSequenceRollover() {
+    var buffer = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ sequence: UInt16, _ timestamp: UInt32) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: sequence, timestamp: timestamp, ssrc: 1, payload: Data([1]))
+    }
+    let initial = packet(65534, 100_000), next = packet(65535, 100_960)
+    buffer.insert(initial); buffer.insert(next)
+    #expect(buffer.pop() == .packet(initial)); #expect(buffer.pop() == .packet(next))
+    let newStart = packet(0, 1_000), following = packet(1, 1_960)
+    buffer.insert(newStart); buffer.insert(following)
+    #expect(buffer.pop() == .packet(newStart)); #expect(buffer.pop() == .packet(following))
+    buffer.insert(initial); buffer.insert(next)
+    let live = packet(2, 2_920)
+    buffer.insert(live)
+    #expect(buffer.pop() == .packet(live))
+}
+
+@Test(.timeLimit(.minutes(1))) func sharedMuteStateProtectsReplacementSessions() async throws {
+    let mute = AudioMuteState()
+    let first = try RTPAudioSession(muteState: mute), second = try RTPAudioSession(muteState: mute)
+    let peer1 = try UDPSocket(), peer2 = try UDPSocket()
+    defer { peer1.close(); peer2.close() }
+    let firstRemote = try AudioSDP.offer(address: "127.0.0.1", port: peer1.localPort, codecs: [.pcmu])
+    let secondRemote = try AudioSDP.offer(address: "127.0.0.1", port: peer2.localPort, codecs: [.pcmu])
+    try await first.start(remote: AudioSDP.parameters(in: firstRemote))
+    try await second.start(remote: AudioSDP.parameters(in: secondRemote))
+    try await peer1.connect(host: "127.0.0.1", port: first.localPort)
+    try await peer2.connect(host: "127.0.0.1", port: second.localPort)
+    var firstPackets = peer1.datagrams.makeAsyncIterator(), secondPackets = peer2.datagrams.makeAsyncIterator()
+    let speech = [Float](repeating: 0.5, count: 960)
+
+    try await first.send(samples: speech)
+    let audibleData = await firstPackets.next()
+    let audible = try RTPPacket(data: #require(audibleData))
+    #expect(audible.payload != Data(repeating: 0xff, count: 160))
+
+    mute.setMuted(true)
+    try await first.send(samples: speech); try await second.send(samples: speech)
+    _ = await firstPackets.next()
+    let mutedSecondData = await secondPackets.next()
+    #expect(try RTPPacket(data: #require(mutedSecondData)).payload == Data(repeating: 0xff, count: 160))
+    // The G.711 resampler finishes its history from before mute on the first frame.
+    try await first.send(samples: speech)
+    let mutedFirstData = await firstPackets.next()
+    #expect(try RTPPacket(data: #require(mutedFirstData)).payload == Data(repeating: 0xff, count: 160))
+
+    mute.setMuted(false)
+    try await second.send(samples: speech)
+    let resumedData = await secondPackets.next()
+    #expect(try RTPPacket(data: #require(resumedData)).payload != Data(repeating: 0xff, count: 160))
+    await first.stop(); await second.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) func unsupportedTelephoneEventsAreRejectedBeforeSendingASequence() async throws {
+    let session = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    var description = try AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcmu])
+    description.media[0].attributes.removeAll { $0.hasPrefix("fmtp:101") }
+    description.media[0].attributes.append("fmtp:101 0-9")
+    try await session.start(remote: AudioSDP.parameters(in: description))
+    await #expect(throws: SIPKitError.self) { try await session.sendDTMFSequence("1#") }
+    await #expect(throws: SIPKitError.self) { try await session.sendDTMF("#") }
+    try await session.sendDTMF("1", durationMilliseconds: 40)
+    await session.stop()
+}

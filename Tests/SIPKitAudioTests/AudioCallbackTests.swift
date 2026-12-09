@@ -2,6 +2,7 @@ import AVFAudio
 import Foundation
 import Testing
 @testable import SIPKitAudio
+import SIPKitMedia
 
 @Suite struct AudioCallbackTests {
     @Test(.timeLimit(.minutes(1))) @MainActor
@@ -26,6 +27,27 @@ import Testing
         let frame = try #require(await output.value)
         #expect(frame.count == 960)
         #expect(frame.contains { abs($0) > 0.01 })
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func capturedAudioStaysMutedWhenUnmutedBeforeQueueDrains() async throws {
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                               channels: 1, interleaved: false))
+        let muteState = AudioMuteState(muted: true)
+        let processor = try CaptureProcessor(input: format, output: format, muteState: muteState)
+        defer { processor.finish() }
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        buffer.frameLength = 960
+        let samples = try #require(buffer.floatChannelData?[0])
+        for index in 0..<960 { samples[index] = 0.5 }
+        processor.submit(buffer)
+        muteState.setMuted(false)
+        processor.submit(buffer)
+        var frames = processor.frames.makeAsyncIterator()
+        let muted = try #require(await frames.next())
+        let resumed = try #require(await frames.next())
+        #expect(muted.allSatisfy { abs($0) < 0.000_001 })
+        #expect(resumed.contains { abs($0) > 0.01 })
     }
 
     @Test(.timeLimit(.minutes(1))) @MainActor

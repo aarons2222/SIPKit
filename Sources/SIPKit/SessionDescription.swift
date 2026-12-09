@@ -126,6 +126,7 @@ public struct AudioMediaParameters: Equatable, Sendable {
     public let payloadType: UInt8
     public let telephoneEventPayloadType: UInt8?
     public let telephoneEventClock: UInt32
+    public let telephoneEventCodes: Set<UInt8>
     public let direction: MediaDirection
     public let maximumAverageBitrate: Int?
     public let inBandFEC: Bool
@@ -149,11 +150,11 @@ public enum AudioSDP {
             if codec == .opus { attributes.append("fmtp:\(payload) minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0") }
         }
         formats.append(String(telephoneEventPayloadType))
-        attributes += ["rtpmap:\(telephoneEventPayloadType) telephone-event/\(clock)", "fmtp:\(telephoneEventPayloadType) 0-16"]
+        attributes += ["rtpmap:\(telephoneEventPayloadType) telephone-event/\(clock)", "fmtp:\(telephoneEventPayloadType) 0-15"]
         if codecs.contains(where: { $0.clockRate != clock }),
            let alternate = (UInt8(96)...127).reversed().first(where: { !formats.contains(String($0)) }) {
             formats.append(String(alternate))
-            attributes += ["rtpmap:\(alternate) telephone-event/8000", "fmtp:\(alternate) 0-16"]
+            attributes += ["rtpmap:\(alternate) telephone-event/8000", "fmtp:\(alternate) 0-15"]
             if clock == 8_000 { attributes[attributes.count - 2] = "rtpmap:\(alternate) telephone-event/48000" }
         }
         attributes += ["ptime:20", "maxptime:20", "rtcp:\(UInt32(port) + 1)", "sendrecv"]
@@ -205,7 +206,18 @@ public enum AudioSDP {
                       [8_000, 48_000].contains(clock) else { return nil }
                 return (event, clock)
             }
-            let event = eventMappings.first(where: { $0.1 == codec.clockRate }) ?? eventMappings.first
+            let preferredEvents = eventMappings.filter { $0.1 == codec.clockRate }
+                + eventMappings.filter { $0.1 != codec.clockRate }
+            let supportedEvents: Set<UInt8> = Set(0...15)
+            var event: (UInt8, UInt32, Set<UInt8>)?
+            for mapping in preferredEvents {
+                let codes = try telephoneEvents(for: mapping.0, in: item)
+                if event == nil { event = (mapping.0, mapping.1, codes) }
+                if !codes.isDisjoint(with: supportedEvents) {
+                    event = (mapping.0, mapping.1, codes)
+                    break
+                }
+            }
             let fmtp = item.values("fmtp").first { $0.split(separator: " ", maxSplits: 1).first == Substring(String(payload)) }
             var settings: [String: String] = [:]
             for value in (fmtp?.split(separator: " ", maxSplits: 1).dropFirst().first ?? "").split(separator: ";") {
@@ -237,7 +249,8 @@ public enum AudioSDP {
             let direction = ["0.0.0.0", "::"].contains(address) ? MediaDirection.inactive : item.direction ?? inherited
             return .init(codec: codec, mediaIndex: index, address: address, port: item.port, rtcpAddress: rtcpAddress, rtcpPort: rtcpPort,
                          payloadType: payload, telephoneEventPayloadType: event?.0, telephoneEventClock: event?.1 ?? codec.clockRate,
-                         direction: direction, maximumAverageBitrate: bitrate, inBandFEC: settings["useinbandfec"] == "1")
+                         telephoneEventCodes: event?.2 ?? [], direction: direction, maximumAverageBitrate: bitrate,
+                         inBandFEC: settings["useinbandfec"] == "1")
         }
         throw SIPKitError.noCompatibleCodec
     }
@@ -250,9 +263,11 @@ public enum AudioSDP {
         var formats = [String(selected.payloadType)]
         var attributes = ["rtpmap:\(selected.payloadType) \(selected.codec.rtpMapping)"]
         if selected.codec == .opus { attributes.append("fmtp:\(selected.payloadType) minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0") }
-        if let event = selected.telephoneEventPayloadType {
+        let supportedEvents = selected.telephoneEventCodes.intersection(Set(0...15))
+        if let event = selected.telephoneEventPayloadType, !supportedEvents.isEmpty {
             formats.append(String(event))
-            attributes += ["rtpmap:\(event) telephone-event/\(selected.telephoneEventClock)", "fmtp:\(event) 0-16"]
+            attributes += ["rtpmap:\(event) telephone-event/\(selected.telephoneEventClock)",
+                           "fmtp:\(event) \(formatTelephoneEvents(supportedEvents))"]
         }
         attributes += ["ptime:20", "maxptime:20", "rtcp:\(UInt32(port) + 1)", selected.direction.answerDirection.rawValue]
         let media = offer.media.enumerated().map { index, offered in
@@ -294,6 +309,41 @@ public enum AudioSDP {
         }
         guard compatible else { throw SIPKitError.invalidSDP("Incompatible answer direction") }
         return accepted
+    }
+    private static func telephoneEvents(for payload: UInt8, in media: SDPMedia) throws -> Set<UInt8> {
+        let values = media.values("fmtp").compactMap { value -> String? in
+            let fields = value.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard fields.first == Substring(String(payload)) else { return nil }
+            return fields.count == 2 ? String(fields[1]) : ""
+        }
+        guard values.count <= 1 else { throw SIPKitError.invalidSDP("Duplicate telephone-event parameters") }
+        guard let value = values.first else { return Set(0...15) }
+        let items = value.split(separator: ",", omittingEmptySubsequences: false)
+        var result: Set<UInt8> = []
+        for item in items {
+            let parts = item.split(separator: "-", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count),
+                  let first = UInt8(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let last = UInt8(parts.last!.trimmingCharacters(in: .whitespaces)), first <= last else {
+                throw SIPKitError.invalidSDP("Invalid telephone-event range")
+            }
+            result.formUnion(first...last)
+        }
+        return result
+    }
+    private static func formatTelephoneEvents(_ events: Set<UInt8>) -> String {
+        let sorted = events.sorted()
+        var ranges: [String] = []
+        var start = sorted[0], previous = sorted[0]
+        for event in sorted.dropFirst() {
+            if Int(event) != Int(previous) + 1 {
+                ranges.append(start == previous ? String(start) : "\(start)-\(previous)")
+                start = event
+            }
+            previous = event
+        }
+        ranges.append(start == previous ? String(start) : "\(start)-\(previous)")
+        return ranges.joined(separator: ",")
     }
     // Both consumers and validation need the selected m-line and payloads at the peer's endpoints.
     static func mediaDescription(_ description: SessionDescription, selecting accepted: AudioMediaParameters,

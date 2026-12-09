@@ -120,7 +120,7 @@ public final class SIPPhone {
     public func setMuted(_ muted: Bool, callID id: UUID) async throws {
         guard let session = media[id] else { throw SIPKitError.invalidState("No media for this call") }
         if muted { mutedCalls.insert(id) } else { mutedCalls.remove(id) }
-        await session.setMuted(muted)
+        session.muteState.setMuted(muted)
     }
     public func sendDTMF(_ digits: String, callID id: UUID) async throws {
         guard let session = media[id] else { throw SIPKitError.invalidState("No media for this call") }
@@ -206,7 +206,8 @@ public final class SIPPhone {
         guard var description = try await client.localDescription(id) else { return }
         try Task.checkCancellation()
         let previous = media[id]
-        let replacement = try RTPAudioSession(ipv6: true, initiallyMuted: mutedCalls.contains(id))
+        let muteState = previous?.muteState ?? AudioMuteState(muted: mutedCalls.contains(id))
+        let replacement = try RTPAudioSession(ipv6: true, muteState: muteState)
         media[id] = replacement; ready.remove(id); refreshAudio()
         description.address = address; description.version &+= 1
         for index in description.media.indices where description.media[index].kind == "audio" && description.media[index].port != 0 {

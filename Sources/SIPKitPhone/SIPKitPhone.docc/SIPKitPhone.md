@@ -62,11 +62,15 @@ Use `setMuted(_:callID:)`, `setHeld(_:callID:)` and `sendDTMF(_:callID:)` for th
 
 Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMedia provides `RTPAudioSession` and the codecs. SIPKitAudio provides microphone capture and playback. SIPKitCallKit connects system audio activation to the selected media session. For manual media, advertise the session’s local RTP port, consume the client’s negotiated remote-media event and pass its audio parameters to the session. PCM frames are 960 mono Float samples at 48 kHz. G.711 uses an 8 kHz RTP clock and Opus uses 48 kHz.
 
+For custom call management, keep one `AudioMuteState` per call and pass it to each `RTPAudioSession` created for that call. Call `setMuted(_:)` on that shared state when the user changes mute; a replacement media session then starts with the same setting. `SIPPhone` manages this automatically. If you implement your own microphone capture, discard or silence samples captured while muted before buffering them, so they cannot be sent after unmuting.
+
 ### PBX compatibility and recovery
 
 The client uses system-trusted TLS and Digest registration. RTP/AVP audio uses separate UDP ports for RTP and RTCP. Deployments requiring SRTP, ICE, TURN, SIP session timers, PRACK or SIP REFER need additional support. Use a reachable media address or a PBX media relay across NAT.
 
 After a network change, wait for a usable route before calling `recoverConnection()`. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
+
+Transient registration failures are retried with backoff until registration succeeds or the account is unregistered or disconnected. Restoring an active call still requires the application's network recovery handling.
 
 ## Topics
 
