@@ -6,7 +6,7 @@ Before submitting a change, run swift test, the offline codec self-test and unsi
 
 Preserve actor ownership and bounds. Foreign audio callbacks must be created outside actor-isolated contexts. No synchronous actor waits on main, unbounded packet queues, certificate bypasses, borrowed C packet data across tasks or optimistic hold success before negotiation.
 
-For a codec change, cover payload mapping, clock rate, packet duration, resampling, loss, DTMF, RTCP and a real socket round trip. For signalling, cover duplicate/late messages, cancellation, timeouts, authentication and reentrancy at awaited writes. Update docs, support limits and the changelog with behavior changes.
+For a codec change, cover payload mapping, clock rate, packet duration, resampling, loss, DTMF, RTCP and a real socket round trip. For signalling, cover duplicate/late messages, cancellation, timeouts, authentication and reentrancy at awaited writes. Update the relevant guide when behavior changes.
 
 Use non-production accounts. Do not commit SIP passwords, Authorization headers, test-account.local.json, certificates/private keys, push tokens or private captures. Keep Opus license/provenance with rebuilt artifacts. Contributions are submitted under the repository's MIT license; third-party components retain their own terms.
 

@@ -67,7 +67,7 @@ The returned handle means the local call was created. Wait for `.callChanged` wi
 
 ## Incoming call
 
-On `.incoming`, correlate the SIP dialog with the app's push metadata and CallKit UUID. Report the system call promptly, then use `try await phone.ring(call.id)` if appropriate. On a system Answer action call `try await phone.answer(call.id)`. `.connecting` means that the SIP answer is being sent; `.active` follows the peer's ACK. A repeated answer of the same pending call joins the same answer operation. Decline with `try await phone.reject(call.id)`.
+When `phone.events` delivers `.callChanged(let call)` with `call.phase == .incoming`, correlate the SIP dialog with the app's push metadata and CallKit UUID. Report the system call promptly, then use `try await phone.ring(call.id)` if appropriate. On a system Answer action call `try await phone.answer(call.id)`. `.connecting` means that the SIP answer is being sent; `.active` follows the peer's ACK. A repeated answer of the same pending call joins the same answer operation. Decline with `try await phone.reject(call.id)`.
 
 For push-first calls, keep the push's existing CallKit UUID and a mapping to `call.id`; the SIP dialog UUID is not a substitute for an existing push report. Do not match unrelated calls solely by caller number.
 

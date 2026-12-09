@@ -50,4 +50,4 @@ Use stable UUIDs and dialog identity. Do not end a replacement call because an o
 
 Report mandatory incoming pushes promptly, before waiting for SIP registration or SDP. Keep the push's server call identity and account identity. If the SIP INVITE arrives first, report it once and reconcile a later push with that report. If the push arrives first, adopt its report when the matching INVITE arrives. Answered-elsewhere cancellation arrives as `.answeredElsewhere`; remove only that dialog.
 
-SIPKit does not implement an APNs provider, HTTPS account API, directory, voicemail push service or CarPlay interface. Those remain application responsibilities. See [production readiness](Production-readiness.md) for required physical-device scenarios.
+SIPKit does not implement an APNs provider, HTTPS account API, directory, voicemail push service or CarPlay interface. Those remain application responsibilities. See [device testing](Testing.md#before-deploying-to-a-pbx) for required physical-device scenarios.

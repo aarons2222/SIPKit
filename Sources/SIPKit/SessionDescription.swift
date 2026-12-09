@@ -121,6 +121,7 @@ public struct AudioMediaParameters: Equatable, Sendable {
     public let mediaIndex: Int
     public let address: String
     public let port: UInt16
+    public let rtcpAddress: String
     public let rtcpPort: UInt16
     public let payloadType: UInt8
     public let telephoneEventPayloadType: UInt8?
@@ -190,14 +191,14 @@ public enum AudioSDP {
             var selected: (AudioCodec, UInt8)?
             for codec in codecs {
                 if let payload = item.formats.compactMap(UInt8.init).first(where: {
-                    if codec == .opus, !(96...127).contains($0) { return false }
+                    guard (96...127).contains($0) || (codec != .opus && $0 == codec.payloadType) else { return false }
                     let mapping = mappings[$0]
                     return mapping == codec.rtpMapping.lowercased() || (codec != .opus && mapping == codec.rtpMapping.lowercased() + "/1")
                 }) { selected = (codec, payload); break }
             }
             guard let (codec, payload) = selected else { continue }
             let eventMappings = item.formats.compactMap(UInt8.init).compactMap { event -> (UInt8, UInt32)? in
-                guard let mapping = mappings[event] else { return nil }
+                guard (96...127).contains(event), let mapping = mappings[event] else { return nil }
                 let parts = mapping.split(separator: "/")
                 guard parts.count >= 2, parts[0] == "telephone-event", let clock = UInt32(parts[1]),
                       [8_000, 48_000].contains(clock) else { return nil }
@@ -212,14 +213,28 @@ public enum AudioSDP {
             }
             let bitrate = settings["maxaveragebitrate"].flatMap(Int.init)
             if let bitrate, !(6_000...510_000).contains(bitrate) { throw SIPKitError.invalidSDP("Invalid Opus maximum bitrate") }
-            let rtcpText = item.values("rtcp").first?.split(separator: " ").first.map(String.init)
-            guard let rtcpPort = rtcpText.flatMap(UInt16.init) ?? (item.port < 65535 ? item.port + 1 : nil), rtcpPort > 0 else {
-                throw SIPKitError.invalidSDP("Invalid RTCP port")
-            }
             let address = item.connectionAddress ?? description.address
+            var rtcpAddress = address
+            let rtcpPort: UInt16
+            if let attribute = item.values("rtcp").first {
+                let fields = attribute.split(whereSeparator: \.isWhitespace)
+                guard let first = fields.first, let port = UInt16(first), port > 0 else {
+                    throw SIPKitError.invalidSDP("Invalid explicit RTCP port")
+                }
+                if fields.count != 1 {
+                    guard fields.count == 4, fields[1] == "IN", ["IP4", "IP6"].contains(fields[2]) else {
+                        throw SIPKitError.invalidSDP("Invalid RTCP address")
+                    }
+                    rtcpAddress = String(fields[3])
+                }
+                rtcpPort = port
+            } else {
+                guard item.port < UInt16.max else { throw SIPKitError.invalidSDP("No adjacent RTCP port") }
+                rtcpPort = item.port + 1
+            }
             let inherited = description.attributes.compactMap(MediaDirection.init(rawValue:)).last ?? .sendrecv
             let direction = ["0.0.0.0", "::"].contains(address) ? MediaDirection.inactive : item.direction ?? inherited
-            return .init(codec: codec, mediaIndex: index, address: address, port: item.port, rtcpPort: rtcpPort,
+            return .init(codec: codec, mediaIndex: index, address: address, port: item.port, rtcpAddress: rtcpAddress, rtcpPort: rtcpPort,
                          payloadType: payload, telephoneEventPayloadType: event?.0, telephoneEventClock: event?.1 ?? codec.clockRate,
                          direction: direction, maximumAverageBitrate: bitrate, inBandFEC: settings["useinbandfec"] == "1")
         }
@@ -251,17 +266,23 @@ public enum AudioSDP {
         guard answer.media.count == offer.media.count else { throw SIPKitError.invalidSDP("Answer changed the media count") }
         for (accepted, offered) in zip(answer.media, offer.media) {
             guard accepted.kind == offered.kind, accepted.transport == offered.transport,
+                  (accepted.port == 0 || offered.port != 0),
                   accepted.formats.allSatisfy({ offered.formats.contains($0) }) else { throw SIPKitError.invalidSDP("Answer changed the offered media") }
         }
         let accepted = try parameters(in: answer, codecs: codecs)
-        let offered = try parameters(in: offer, codecs: [accepted.codec])
+        guard answer.media.filter({ $0.port != 0 }).count == 1 else {
+            throw SIPKitError.invalidSDP("Only one negotiated audio stream is supported")
+        }
+        let selectedOffer = mediaDescription(offer, selecting: accepted)
+        let offered = try parameters(in: selectedOffer, codecs: [accepted.codec])
         guard accepted.mediaIndex == offered.mediaIndex, accepted.payloadType == offered.payloadType else {
             throw SIPKitError.invalidSDP("Answer changed the codec mapping")
         }
         if let event = accepted.telephoneEventPayloadType {
-            guard offer.media[offered.mediaIndex].values("rtpmap").contains(where: {
-                $0.lowercased() == "\(event) telephone-event/\(accepted.telephoneEventClock)"
-            }) else { throw SIPKitError.invalidSDP("Answer changed the telephone-event mapping") }
+            guard offered.telephoneEventPayloadType == event,
+                  offered.telephoneEventClock == accepted.telephoneEventClock else {
+                throw SIPKitError.invalidSDP("Answer changed the telephone-event mapping")
+            }
         }
         let compatible: Bool
         switch offered.direction {
@@ -273,6 +294,29 @@ public enum AudioSDP {
         guard compatible else { throw SIPKitError.invalidSDP("Incompatible answer direction") }
         return accepted
     }
+    // Both consumers and validation need the selected m-line and payloads at the peer's endpoints.
+    static func mediaDescription(_ description: SessionDescription, selecting accepted: AudioMediaParameters,
+                                 direction: MediaDirection? = nil) -> SessionDescription {
+        var result = description
+        for index in result.media.indices where index != accepted.mediaIndex { result.media[index].port = 0 }
+        let index = accepted.mediaIndex
+        var formats = [String(accepted.payloadType)]
+        if let event = accepted.telephoneEventPayloadType { formats.append(String(event)) }
+        result.media[index].formats = formats
+        result.media[index].attributes.removeAll { attribute in
+            guard let colon = attribute.firstIndex(of: ":"),
+                  ["rtpmap", "fmtp", "rtcp-fb"].contains(attribute[..<colon]),
+                  let payload = attribute[attribute.index(after: colon)...].split(whereSeparator: \.isWhitespace).first,
+                  payload != "*" else { return false }
+            return !formats.contains(String(payload))
+        }
+        if let direction {
+            result.media[index].attributes.removeAll { MediaDirection(rawValue: $0) != nil }
+            result.media[index].attributes.append(direction.rawValue)
+        }
+        return result
+    }
+
 }
 
 /// Convenience API for callers that explicitly require Opus only.

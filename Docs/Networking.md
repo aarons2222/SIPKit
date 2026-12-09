@@ -6,7 +6,7 @@ SIPKit supports an outbound SIP-over-TLS connection, normally port 5061. TLS use
 
 REGISTER expiry is negotiated, refreshed at roughly 80% of the accepted lifetime and removed with unregister. The account defaults to a 300-second lifetime. A transaction initially has a 32-second deadline. An initial INVITE's first provisional response switches to the separate 180-second ringing deadline. Applications may set these durations before constructing a client.
 
-SIP UDP/TCP, DNS SRV/NAPTR routing, outbound flow extensions, PRACK/100rel, UPDATE, session timers and general forked-dialog handling are not implemented. A configured host/port is required. Do not assume SIPKit is a drop-in implementation of every PJSIP feature.
+SIP UDP/TCP, DNS SRV/NAPTR routing, outbound flow extensions, PRACK/100rel, UPDATE, session timers and general forked-dialog handling are not implemented. A configured host/port is required.
 
 ## RTP and RTCP
 
@@ -25,3 +25,15 @@ When a confirmed dialog loses TLS, the client preserves its stable identity in r
 Invoke recovery after the application's network monitor reports a usable route. Do not create concurrent independent recovery loops for the same endpoint. A failed or expired recovery closes the affected dialog. The controlled test suite verifies replacement transport/media negotiation; physical Wi-Fi/cellular handover, long idle and carrier/NAT64 behavior remain release gates.
 
 A signalling event-stream overflow is terminal for that client. Release it and construct a fresh endpoint; re-registering a client with a closed events stream cannot restore event delivery. SIPPhone rejects new registration/recovery after this condition.
+
+## Diagnosing a call
+
+| Symptom | What to check |
+| --- | --- |
+| Registration fails | TLS hostname and trust chain, SIP password, registrar domain and final SIP status |
+| An incoming call stays in `connecting` | Delivery of the peer’s ACK, dialog tags and the PBX route |
+| An active call has silent or one-way audio | Microphone permission, CallKit audio activation, the advertised RTP address and port, and the PBX media relay |
+| Keypad tones fail | The negotiated telephone-event payload and clock, and completion of the DTMF sequence |
+| A second call takes the wrong audio route | Completion of hold and resume and the app’s call UUID mapping |
+
+For a support report, include the package revision, device, codec, call direction and sanitized SIP status. Remove credentials, Authorization headers, push tokens and personal numbers.

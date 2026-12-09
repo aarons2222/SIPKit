@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# libopus ships the same upstream headers in each Apple platform slice.
+Artifacts/Opus.xcframework/** linguist-vendored

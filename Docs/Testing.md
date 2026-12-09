@@ -2,7 +2,7 @@
 
 ## Local checks
 
-Run from the repository root with Xcode selected:
+From the repository root, use the Xcode toolchain to run these checks.
 
 ```sh
 swift test
@@ -46,3 +46,9 @@ The call command sends a quiet 440-Hz tone, never microphone audio, and accepts 
 Set JSON `codec` to `opus`, `pcmu` or `pcma` to test one codec. Alternatively remove `codec` and use `codecs: ["opus", "pcma", "pcmu"]` for an ordered list. The environment equivalent for one codec is SIPKIT_CODEC.
 
 The probe also accepts SIPKIT_USER, SIPKIT_PASSWORD, SIPKIT_DOMAIN and optional SIPKIT_HOST, SIPKIT_PORT and SIPKIT_MEDIA_ADDRESS. Do not pass a password on the command line or commit a local configuration. Use a non-production account and an authorized destination; the command places a real call. TLS trust checks remain enabled.
+
+## Before deploying to a PBX
+
+Use a physical iPhone and a test account on the intended PBX. Place and answer calls with each enabled codec. Check two-way audio, mute, hold and resume, keypad tones, speaker and Bluetooth routes. With two calls, switch focus and confirm which call carries microphone audio.
+
+Exercise incoming pushes with the device locked, a call answered elsewhere and a Wi-Fi to cellular transition. Check registration after a long idle interval and after signing out. Record the device, OS, package revision, PBX and results. The offline tests cover protocol and codec behavior. The device checks cover audio hardware, push delivery and the deployed network.
