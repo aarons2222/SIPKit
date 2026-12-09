@@ -86,6 +86,8 @@ public actor SIPClient {
     private var registrationOperation: Task<Void, Error>?
     private var registrationOperationEnabled = true
     private var registrationOperationID = UUID()
+    private var retirementOperation: Task<Void, Error>?
+    private var retired = false
     private var reconnectOperation: Task<Void, Error>?
     private var reconnectOperationID = UUID()
     public private(set) var lastRegistrationStatus = 0
@@ -183,6 +185,10 @@ public actor SIPClient {
     public var calls: [SIPCall] { records.values.map(\.call).filter { ![.ended, .failed].contains($0.phase) } }
 
     public func connect() async throws {
+        try requireUsableClient()
+        try await connectForRegistration()
+    }
+    private func connectForRegistration() async throws {
         try requireEventStream()
         if let operation = connectionOperation { try await operation.value; return }
         guard connectionInfo == nil else { return }
@@ -215,7 +221,7 @@ public actor SIPClient {
     }
 
     public func register(forceRefresh: Bool = false) async throws {
-        try requireEventStream()
+        try requireUsableClient()
         let changed = setRegistrationIntent(true)
         try await changeRegistration(enabled: true, forceRefresh: changed || forceRefresh)
     }
@@ -243,7 +249,7 @@ public actor SIPClient {
                 guard self.calls.isEmpty else { throw Self.unregisterBusy }
                 self.registrationTask?.cancel(); self.registrationTask = nil
                 if self.connectionInfo != nil || !self.registrationContacts.isEmpty {
-                    try await self.connect()
+                    try await self.connectForRegistration()
                     _ = try await self.performRegistration(expires: 0)
                 }
                 if self.registrationOperationID == token { self.emit(.registration(.unregistered)) }
@@ -260,7 +266,7 @@ public actor SIPClient {
         emit(.registration(.registering))
         do {
             guard (1...86_400).contains(account.registrationLifetime) else { throw SIPKitError.invalidState("Registration lifetime must be 1...86400 seconds") }
-            try await connect()
+            try await connectForRegistration()
             generation = connectionGeneration
             let expires = try await performRegistration(expires: account.registrationLifetime)
             guard registrationOperationID == token, !Task.isCancelled else { throw CancellationError() }
@@ -333,6 +339,33 @@ public actor SIPClient {
             throw error
         }
     }
+
+    /// Permanently retires an idle account, removing its SIP registration before closing the connection.
+    /// Concurrent registration requests finish or fail before the account is unregistered.
+    public func retire() async throws {
+        if let retirementOperation {
+            try await retirementOperation.value
+            return
+        }
+        guard calls.isEmpty else { throw Self.unregisterBusy }
+        retired = true
+        let operation = Task {
+            let result: Result<Void, Error>
+            do {
+                try await self.unregister()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            await self.disconnect()
+            self.eventsClosed = true
+            self.eventContinuation.finish()
+            try result.get()
+        }
+        retirementOperation = operation
+        try await operation.value
+    }
+
     public func disconnect() async {
         connectionOperationID = UUID(); connectionOperation?.cancel(); connectionOperation = nil
         reconnectOperationID = UUID(); reconnectOperation?.cancel(); reconnectOperation = nil
@@ -351,7 +384,7 @@ public actor SIPClient {
 
     /// Returns immediately; progress and terminal results arrive on events.
     public func dial(_ destination: SIPURI, offer: SessionDescription, id: UUID = UUID()) async throws -> UUID {
-        try requireEventStream()
+        try requireUsableClient()
         guard connectionInfo != nil else { throw SIPKitError.invalidState("Connect before dialling") }
         prune()
         guard cancelledDials[id] == nil else { throw CancellationError() }
@@ -518,7 +551,7 @@ public actor SIPClient {
     /// Reopen TLS and registration while retaining confirmed dialogs. The application then
     /// relocates each RTP endpoint and calls renegotiate(); it owns route-change policy.
     public func reconnect() async throws {
-        try requireEventStream()
+        try requireUsableClient()
         if let operation = reconnectOperation { try await operation.value; return }
         if !calls.isEmpty { setRegistrationIntent(true) }
         let token = UUID(), intent = registrationIntent; reconnectOperationID = token
@@ -931,6 +964,7 @@ public actor SIPClient {
         }
     }
     private func receiveInvite(_ message: SIPMessage) async throws {
+        guard !retired else { try await respond(to: message, code: 480, reason: "Temporarily Unavailable"); return }
         guard Self.parameter("tag", in: message["To"]!) == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
         guard calls.count < 2 else { try await respond(to: message, code: 486, reason: "Busy Here"); return }
         guard !records.values.contains(where: { $0.call.dialogID == message["Call-ID"] && $0.endedAt == nil }) else { try await respond(to: message, code: 482, reason: "Loop Detected"); return }
@@ -1096,6 +1130,10 @@ public actor SIPClient {
     }
     private func requireEventStream() throws {
         guard !eventsClosed else { throw SIPKitError.invalidState("The SIP event stream overflowed. Create a new client.") }
+    }
+    private func requireUsableClient() throws {
+        guard !retired else { throw SIPKitError.invalidState("The SIP account has been retired. Create a new client.") }
+        try requireEventStream()
     }
     private func emit(_ event: SIPEvent) {
         if case .registration(let state) = event { registrationState = state }

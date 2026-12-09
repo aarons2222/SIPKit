@@ -287,6 +287,68 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await client.disconnect()
     }
 
+    @Test func retiringAccountRemovesItsBindingBeforeClosingTheConnection() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let registered = try await peer.next(0)
+        await peer.inject(reply(registered)); try await registration.value
+
+        let retirement = Task { try await client.retire() }
+        let removal = try await peer.next(1)
+        #expect(removal.method == "REGISTER" && removal["Expires"] == "0")
+        #expect(removal["Contact"] == registered["Contact"]?.replacingOccurrences(of: "expires=300", with: "expires=0"))
+        #expect(!(await peer.closed))
+        await #expect(throws: SIPKitError.self) { try await client.register() }
+        await #expect(throws: SIPKitError.self) { try await client.reconnect() }
+        await peer.inject(try incoming())
+        #expect(try await peer.next(2).status == 480)
+        await peer.inject(reply(removal)); try await retirement.value
+        #expect(await peer.closed)
+        #expect(await client.registrationState == .unregistered)
+        try await client.retire()
+        await #expect(throws: SIPKitError.self) { try await client.connect() }
+    }
+
+    @Test func retiringAccountWaitsForRegistrationAlreadyInFlight() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let first = try await peer.next(0)
+        let retirement = Task { try await client.retire() }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(await peer.count == 1)
+        await peer.inject(reply(first)); try await registration.value
+        let removal = try await peer.next(1)
+        #expect(removal.method == "REGISTER" && removal["Expires"] == "0")
+        await peer.inject(reply(removal)); try await retirement.value
+        #expect(await peer.closed)
+        await #expect(throws: SIPKitError.self) { try await client.register() }
+    }
+
+    @Test func failedRetirementStillClosesTheConnectionAndReportsFailure() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        await peer.inject(reply(try await peer.next(0))); try await registration.value
+        let retirement = Task { try await client.retire() }
+        let removal = try await peer.next(1)
+        await peer.inject(reply(removal, status: 503))
+        await #expect(throws: SIPKitError.self) { try await retirement.value }
+        #expect(await peer.closed)
+        await #expect(throws: SIPKitError.self) { try await client.retire() }
+        await #expect(throws: SIPKitError.self) { try await client.register() }
+    }
+
+    @Test func retiringAnAccountWithALiveCallPreservesTheCall() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        await peer.inject(try incoming())
+        _ = try await nextCall(.incoming, events: &events)
+        await #expect(throws: SIPKitError.self) { try await client.retire() }
+        #expect(!(await peer.closed))
+        #expect(await client.calls.count == 1)
+        await client.disconnect()
+    }
+
     @Test func initialINVITERetainsProxyAndRegistrarAuthentication() async throws {
         let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
         var events = client.events.makeAsyncIterator(); try await client.connect()
