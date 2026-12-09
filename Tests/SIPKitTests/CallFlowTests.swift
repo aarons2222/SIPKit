@@ -300,9 +300,10 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(!(await peer.closed))
         await #expect(throws: SIPKitError.self) { try await client.register() }
         await #expect(throws: SIPKitError.self) { try await client.reconnect() }
+        let duplicateRetirement = Task { try await client.retire() }
         await peer.inject(try incoming())
         #expect(try await peer.next(2).status == 480)
-        await peer.inject(reply(removal)); try await retirement.value
+        await peer.inject(reply(removal)); try await retirement.value; try await duplicateRetirement.value
         #expect(await peer.closed)
         #expect(await client.registrationState == .unregistered)
         try await client.retire()
@@ -322,6 +323,46 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await peer.inject(reply(removal)); try await retirement.value
         #expect(await peer.closed)
         await #expect(throws: SIPKitError.self) { try await client.register() }
+    }
+
+    @Test func retiringAnUnregisteredAccountPreventsLateRegistration() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.retire()
+        await #expect(throws: SIPKitError.self) { try await client.register() }
+        #expect(await peer.count == 0)
+    }
+
+    @Test func switchingAccountsRemovesOnlyThePreviousBinding() async throws {
+        let oldPeer = TestTransport(), newPeer = TestTransport()
+        let oldClient = try SIPClient(account: account(), transportFactory: { oldPeer })
+        let newAccount = try SIPAccount(username: "200", password: "test-only-secret", domain: "example.com")
+        let newClient = SIPClient(account: newAccount, transportFactory: { newPeer })
+        var newEvents = newClient.events.makeAsyncIterator()
+
+        let oldRegistration = Task { try await oldClient.register() }
+        let oldBinding = try await oldPeer.next(0)
+        await oldPeer.inject(reply(oldBinding)); try await oldRegistration.value
+
+        let retirement = Task { try await oldClient.retire() }
+        let oldRemoval = try await oldPeer.next(1)
+        let newRegistration = Task { try await newClient.register() }
+        let newBinding = try await newPeer.next(0)
+        #expect(oldRemoval["Expires"] == "0")
+        #expect(oldRemoval["Contact"] == oldBinding["Contact"]?.replacingOccurrences(of: "expires=300", with: "expires=0"))
+        #expect(newBinding["Expires"] == "300")
+        await newPeer.inject(reply(newBinding)); try await newRegistration.value
+        await oldPeer.inject(reply(oldRemoval)); try await retirement.value
+        #expect(await oldPeer.closed)
+        #expect(!(await newPeer.closed))
+
+        var invite = try incoming()
+        invite.startLine = .request(method: "INVITE", uri: try SIPURI("sip:200@example.com"))
+        invite["From"] = "<sip:300@example.com>;tag=peer-tag"
+        invite["To"] = "<sip:200@example.com>"
+        await newPeer.inject(invite)
+        #expect(try await newPeer.next(1).status == 100)
+        #expect(try await nextCall(.incoming, events: &newEvents).remoteURI.user == "300")
+        await newClient.disconnect()
     }
 
     @Test func failedRetirementStillClosesTheConnectionAndReportsFailure() async throws {
