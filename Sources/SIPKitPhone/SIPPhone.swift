@@ -58,9 +58,9 @@ public final class SIPPhone {
                             codec: SIPPhoneCodec? = nil) throws {
         try self.init(account: SIPAccount(username: username, password: password, domain: domain, port: port, codec: codec))
     }
-    public func register() async throws {
+    public func register(forceRefresh: Bool = true) async throws {
         guard !eventsClosed else { throw SIPKitError.invalidState("The event stream closed; create a new endpoint") }
-        try await client.register()
+        try await client.register(forceRefresh: forceRefresh)
     }
     public func unregister() async throws { try await client.unregister() }
 
@@ -69,7 +69,7 @@ public final class SIPPhone {
         guard !callSetupActive, !focusChanging else { throw SIPKitError.invalidState("Another call operation is in progress") }
         callSetupActive = true; defer { callSetupActive = false }
         guard media[id] == nil else { throw SIPKitError.invalidState("Call handle is already in use") }
-        try await register()
+        try await register(forceRefresh: false)
         guard await client.calls.count < 2 else { throw SIPKitError.invalidState("Call limit reached") }
         let uri = try SIPURI(destination), previous = focusedCallID
         let heldPrevious = try await holdPrevious(except: id)

@@ -5,7 +5,10 @@ import Security
 public struct SIPConnectionInfo: Sendable, Equatable {
     public let localAddress: String
     public let localPort: UInt16
-    public init(localAddress: String, localPort: UInt16) { self.localAddress = localAddress; self.localPort = localPort }
+    public let remoteAddress: String?
+    public init(localAddress: String, localPort: UInt16, remoteAddress: String? = nil) {
+        self.localAddress = localAddress; self.localPort = localPort; self.remoteAddress = remoteAddress
+    }
 }
 
 public protocol SIPTransport: Sendable {
@@ -16,7 +19,7 @@ public protocol SIPTransport: Sendable {
 }
 
 /// System-trusted TLS only. No certificate-verification bypass is exposed.
-public actor TLSSIPTransport: SIPTransport {
+public actor TLSSIPTransport: SIPOutboundTransport {
     public nonisolated let messages: AsyncThrowingStream<SIPMessage, Error>
     private let continuation: AsyncThrowingStream<SIPMessage, Error>.Continuation
     private let host: String
@@ -28,6 +31,13 @@ public actor TLSSIPTransport: SIPTransport {
     private var decoder = SIPStreamDecoder()
     private var closed = false
     private var ready = false
+    private var outbound = false
+    private var flowTimer: UInt32?
+    private var keepAliveTask: Task<Void, Never>?
+    private var pongDeadline: Task<Void, Never>?
+    private var pendingPing: UUID?
+    private var keepAliveGeneration = UUID()
+    private var lastWrite = ContinuousClock.now
 
     public init(host: String, port: UInt16 = 5061) {
         self.host = host; self.port = port
@@ -53,8 +63,11 @@ public actor TLSSIPTransport: SIPTransport {
         } onCancel: { [weak self] in Task { await self?.close() } }
     }
     public func send(_ message: SIPMessage) async throws {
+        try await write(message.encoded())
+    }
+    private func write(_ data: Data) async throws {
         guard let connection, ready, !closed else { throw SIPKitError.transport("TLS is not connected") }
-        let data = try message.encoded()
+        lastWrite = .now
         try await withCheckedThrowingContinuation { (pending: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error { pending.resume(throwing: SIPKitError.transport(error.localizedDescription)) }
@@ -62,9 +75,61 @@ public actor TLSSIPTransport: SIPTransport {
             })
         }
     }
+    public func setRegistrationKeepAlive(outbound: Bool, flowTimer: UInt32?) {
+        guard !closed, self.outbound != outbound || self.flowTimer != flowTimer else { return }
+        self.outbound = outbound
+        self.flowTimer = flowTimer
+        keepAliveGeneration = UUID()
+        cancelPing()
+        scheduleKeepAlive()
+    }
+    private func scheduleKeepAlive() {
+        keepAliveTask?.cancel()
+        guard ready, !closed else { return }
+        let delay: Duration
+        if let flowTimer, flowTimer > 0 {
+            let upper = Double(flowTimer)
+            delay = .seconds(Double.random(in: (0.8 * upper)...upper))
+        } else if outbound {
+            delay = .seconds(Double.random(in: 72...90))
+        } else {
+            delay = max(.zero, ContinuousClock.now.duration(to: lastWrite + .seconds(90)))
+        }
+        let generation = keepAliveGeneration
+        keepAliveTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.sendKeepAlive(generation: generation)
+        }
+    }
+    private func sendKeepAlive(generation: UUID) async {
+        guard ready, !closed, generation == keepAliveGeneration else { return }
+        if !outbound, flowTimer == nil, lastWrite.duration(to: .now) < .seconds(90) {
+            scheduleKeepAlive()
+            return
+        }
+        if outbound, pendingPing == nil {
+            let ping = UUID()
+            pendingPing = ping
+            pongDeadline = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                await self?.pingTimedOut(ping)
+            }
+        }
+        do { try await write(Data([13, 10, 13, 10])) }
+        catch { if !closed { fail(error) }; return }
+        if generation == keepAliveGeneration { scheduleKeepAlive() }
+    }
+    private func pingTimedOut(_ ping: UUID) {
+        guard pendingPing == ping else { return }
+        fail(SIPKitError.transport("The registrar did not acknowledge the TLS keep-alive"))
+    }
+    private func cancelPing() {
+        pongDeadline?.cancel(); pongDeadline = nil; pendingPing = nil
+    }
     public func close() {
         guard !closed else { return }
         closed = true; ready = false; deadline?.cancel(); deadline = nil
+        keepAliveTask?.cancel(); keepAliveTask = nil; cancelPing()
         opening?.resume(throwing: CancellationError()); opening = nil
         connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
         continuation.finish()
@@ -79,7 +144,13 @@ public actor TLSSIPTransport: SIPTransport {
             }
             let local = String(describing: address).split(separator: "%").first.map(String.init) ?? ""
             ready = true; deadline?.cancel(); deadline = nil
-            opening?.resume(returning: .init(localAddress: local, localPort: port.rawValue)); opening = nil
+            var remote: String?
+            if case .hostPort(let peer, _) = connection.currentPath?.remoteEndpoint {
+                remote = String(describing: peer).split(separator: "%").first.map(String.init)
+            }
+            lastWrite = .now
+            scheduleKeepAlive()
+            opening?.resume(returning: .init(localAddress: local, localPort: port.rawValue, remoteAddress: remote)); opening = nil
             receive()
         case .failed(let error): fail(SIPKitError.transport(error.localizedDescription))
         case .cancelled: fail(SIPKitError.transport("TLS connection closed"))
@@ -96,7 +167,10 @@ public actor TLSSIPTransport: SIPTransport {
         if let error { fail(SIPKitError.transport(error.localizedDescription)); return }
         do {
             if let data {
-                for message in try decoder.append(data) {
+                var receivedCRLF = false
+                let messages = try decoder.append(data, onKeepAlive: { receivedCRLF = true })
+                if receivedCRLF { cancelPing() }
+                for message in messages {
                     if case .dropped = continuation.yield(message) { throw SIPKitError.transport("SIP receive queue overflow") }
                 }
             }

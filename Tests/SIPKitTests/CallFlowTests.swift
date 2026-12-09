@@ -296,7 +296,7 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         let retirement = Task { try await client.retire() }
         let removal = try await peer.next(1)
         #expect(removal.method == "REGISTER" && removal["Expires"] == "0")
-        #expect(removal["Contact"] == registered["Contact"]?.replacingOccurrences(of: "expires=300", with: "expires=0"))
+        #expect(removal["Contact"] == registered["Contact"])
         #expect(!(await peer.closed))
         await #expect(throws: SIPKitError.self) { try await client.register() }
         await #expect(throws: SIPKitError.self) { try await client.reconnect() }
@@ -348,7 +348,7 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         let newRegistration = Task { try await newClient.register() }
         let newBinding = try await newPeer.next(0)
         #expect(oldRemoval["Expires"] == "0")
-        #expect(oldRemoval["Contact"] == oldBinding["Contact"]?.replacingOccurrences(of: "expires=300", with: "expires=0"))
+        #expect(oldRemoval["Contact"] == oldBinding["Contact"])
         #expect(newBinding["Expires"] == "300")
         await newPeer.inject(reply(newBinding)); try await newRegistration.value
         await oldPeer.inject(reply(oldRemoval)); try await retirement.value
@@ -862,7 +862,7 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await first.inject(reply(registration)); try await initial.value
         let recovering = Task { try await client.reconnect() }
         let refresh = try await next.next(0)
-        #expect(refresh.values(for: "Contact") == ["<sip:100@192.0.2.11:51001;transport=tls>;expires=300", original + ";expires=0"])
+        #expect(refresh.values(for: "Contact") == ["<sip:100@192.0.2.11:51001;transport=tls>", original + ";expires=0"])
         await next.inject(reply(refresh)); try await recovering.value
         await client.disconnect()
     }
@@ -879,7 +879,7 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         while let event = await events.next() { if case .disconnected = event { break } }
         let signout = Task { try await client.unregister() }
         let remove = try await next.next(0)
-        #expect(remove["Contact"] == "<sip:100@192.0.2.10:50610;transport=tls>;expires=0")
+        #expect(remove["Contact"] == "<sip:100@192.0.2.10:50610;transport=tls>" && remove["Expires"] == "0")
         await next.inject(reply(remove)); try await signout.value
         #expect(await client.registrationState == .unregistered)
         await client.disconnect()
@@ -942,7 +942,7 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(retry.cseq?.number == 2)
         #expect(retry.values(for: "Contact").contains("<sip:100@192.0.2.10:50610;transport=tls>;expires=0"))
         await replacement.inject(reply(retry))
-        try await client.register()
+        try await client.register(forceRefresh: false)
         #expect(await first.count == 1)
         await client.disconnect()
     }

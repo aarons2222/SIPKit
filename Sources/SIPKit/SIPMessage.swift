@@ -21,6 +21,12 @@ public struct SIPURI: Hashable, Sendable, CustomStringConvertible {
     public let isSecure: Bool
     public var description: String { rawValue }
 
+    var isLooseRoute: Bool {
+        let authority = rawValue.split(separator: "@").last ?? rawValue[...]
+        let parameters = authority.prefix { $0 != "?" }.split(separator: ";").dropFirst()
+        return parameters.contains { $0.prefix { $0 != "=" }.lowercased() == "lr" }
+    }
+
     public init(_ value: String) throws {
         guard !value.isEmpty, !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || $0.value < 32 }),
               let colon = value.firstIndex(of: ":") else { throw SIPKitError.invalidURI(value) }
@@ -181,17 +187,20 @@ public struct SIPStreamDecoder: Sendable {
     private var pendingBody: (message: SIPMessage, length: Int)?
     public init() {}
     public mutating func append(_ bytes: Data) throws -> [SIPMessage] {
+        try append(bytes, onKeepAlive: {})
+    }
+    mutating func append(_ bytes: Data, onKeepAlive: () -> Void) throws -> [SIPMessage] {
         var result: [SIPMessage] = []
         var cursor = bytes.startIndex
         while cursor < bytes.endIndex {
             let end = cursor + min(bytes.endIndex - cursor, Self.maximumHeaderBytes)
             buffer.append(contentsOf: bytes[cursor..<end])
-            try drain(into: &result)
+            try drain(into: &result, onKeepAlive: onKeepAlive)
             cursor = end
         }
         return result
     }
-    private mutating func drain(into result: inout [SIPMessage]) throws {
+    private mutating func drain(into result: inout [SIPMessage], onKeepAlive: () -> Void) throws {
         while true {
             if var body = pendingBody {
                 guard buffer.count >= body.length else { return }
@@ -201,7 +210,9 @@ public struct SIPStreamDecoder: Sendable {
                 result.append(body.message)
                 continue
             }
-            while buffer.starts(with: [13, 10]) { buffer.removeFirst(2); searchOffset = 0 }
+            while buffer.starts(with: [13, 10]) {
+                buffer.removeFirst(2); searchOffset = 0; onKeepAlive()
+            }
             let search = (buffer.startIndex + searchOffset)..<buffer.endIndex
             guard let delimiter = buffer.range(of: Self.delimiter, in: search) else {
                 let excess = buffer.count - Self.maximumHeaderBytes

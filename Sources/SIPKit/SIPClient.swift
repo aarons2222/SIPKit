@@ -17,6 +17,8 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     public let host: String
     public let port: UInt16
     public var registrationLifetime: Int = 300
+    /// Overrides the stable installation UUID shared by this app's outbound SIP registrations.
+    public var registrationInstanceID: UUID?
     public var userAgent = "SIPKit/0.1"
     public var transactionTimeout: Duration = .seconds(32)
     public var inviteRingingTimeout: Duration = .seconds(180)
@@ -83,6 +85,8 @@ public actor SIPClient {
     private var registrationIntent = UUID()
     private static let unregisterBusy = SIPKitError.invalidState("Cannot unregister while a call is live")
     private var registrationRetryDelay = 1.0
+    private var minimumRegistrationLifetime = 0
+    private var retryAfter: UInt32?
     private var registrationOperation: Task<Void, Error>?
     private var registrationOperationEnabled = true
     private var registrationOperationID = UUID()
@@ -95,7 +99,13 @@ public actor SIPClient {
     private var connectionGeneration = UUID()
     private var registrationCSeq: UInt32 = 0
     // The registrar may have applied an update even when its response was lost.
-    private var registrationContacts: [String: ContinuousClock.Instant] = [:]
+    private var registrationContacts = RegistrationBindings()
+    private var instanceID: UUID?
+    private var outboundRejected = false
+    private var outboundNegotiated = false
+    private var contactEndpoint: RegistrationEndpoint?
+    private var viaEndpoint: RegistrationEndpoint?
+    private var serviceRoutes: [SIPURI] = []
     private let registrationID = UUID().uuidString + "@sipkit.invalid"
     private let registrationTag = UUID().uuidString
     private var records: [UUID: Dialog] = [:]
@@ -200,6 +210,7 @@ public actor SIPClient {
     }
     private func openConnection() async throws {
         let generation = UUID(); connectionGeneration = generation
+        contactEndpoint = nil; viaEndpoint = nil; outboundRejected = false; outboundNegotiated = false; serviceRoutes = []
         let transport = transportFactory(); self.transport = transport
         do {
             let info = try await transport.connect()
@@ -220,7 +231,9 @@ public actor SIPClient {
         }
     }
 
-    public func register(forceRefresh: Bool = false) async throws {
+    /// An explicit registration renews the binding on the wire. Concurrent renewals share one transaction.
+    /// Pass false to reuse a binding with more than ten seconds remaining.
+    public func register(forceRefresh: Bool = true) async throws {
         try requireUsableClient()
         let changed = setRegistrationIntent(true)
         try await changeRegistration(enabled: true, forceRefresh: changed || forceRefresh)
@@ -268,12 +281,12 @@ public actor SIPClient {
             guard (1...86_400).contains(account.registrationLifetime) else { throw SIPKitError.invalidState("Registration lifetime must be 1...86400 seconds") }
             try await connectForRegistration()
             generation = connectionGeneration
-            let expires = try await performRegistration(expires: account.registrationLifetime)
+            let expires = try await performRegistration(expires: max(account.registrationLifetime, minimumRegistrationLifetime))
             guard registrationOperationID == token, !Task.isCancelled else { throw CancellationError() }
             guard connectionGeneration == generation, connectionInfo != nil else { throw SIPKitError.transport("Registration connection closed") }
             emit(.registration(.registered(expires: Date().addingTimeInterval(Double(expires)))))
             registrationRetryDelay = 1
-            if registrationDesired { scheduleRegistration(after: Double(expires) * 0.8) }
+            if registrationDesired { scheduleRegistration(after: Self.refreshDelay(expires: expires, requested: max(account.registrationLifetime, minimumRegistrationLifetime))) }
         } catch {
             if registrationOperationID == token, !Task.isCancelled {
                 if let generation, generation == connectionGeneration,
@@ -304,7 +317,8 @@ public actor SIPClient {
         }
     }
     private func scheduleRegistrationRetry() {
-        let delay = registrationRetryDelay
+        let delay = retryAfter.map(Double.init) ?? registrationRetryDelay
+        retryAfter = nil
         registrationRetryDelay = min(registrationRetryDelay * 2, 60)
         scheduleRegistration(after: delay)
     }
@@ -371,7 +385,7 @@ public actor SIPClient {
         reconnectOperationID = UUID(); reconnectOperation?.cancel(); reconnectOperation = nil
         for operation in hangupOperations.values { operation.cancel() }; hangupOperations.removeAll()
         registrationOperationID = UUID(); registrationOperation?.cancel(); registrationOperation = nil
-        registrationDesired = false; registrationIntent = UUID(); registrationRetryDelay = 1
+        registrationDesired = false; registrationIntent = UUID(); registrationRetryDelay = 1; serviceRoutes = []
         cancelRegistrationSchedule()
         let old = transport; transport = nil; connectionInfo = nil; connectionGeneration = UUID()
         receiveTask?.cancel(); receiveTask = nil
@@ -392,7 +406,7 @@ public actor SIPClient {
         _ = try AudioSDP.parameters(in: offer, codecs: account.codecs)
         let sipID = Self.dialogID(for: id), tag = UUID().uuidString
         var request = try makeRequest("INVITE", uri: destination, callID: sipID, cseq: 1,
-                                     from: "<\(account.identity)>;tag=\(tag)", to: "<\(destination)>")
+                                     from: "<\(account.identity)>;tag=\(tag)", to: "<\(destination)>", routes: serviceRoutes)
         request.body = try offer.encoded(); request["Content-Type"] = "application/sdp"
         let call = SIPCall(id: id, dialogID: sipID, remoteURI: destination, outgoing: true, phase: .dialling)
         records[id] = Dialog(call: call, invite: request, localHeader: request["From"]!, remoteHeader: request["To"]!,
@@ -577,63 +591,127 @@ public actor SIPClient {
         else { try await connect() }
     }
 
+    static func refreshDelay(expires: Int, requested: Int) -> Double {
+        if expires <= 5 { return max(0.5, Double(expires - 1)) }
+        return Double(max(5, min(requested, expires - 5)))
+    }
+
+    private var offersOutbound: Bool { transport is any SIPOutboundTransport && !outboundRejected }
+
+    private func registrationContact() throws -> RegistrationContact {
+        if offersOutbound, instanceID == nil {
+            instanceID = try account.registrationInstanceID ?? RegistrationIdentity.load()
+        }
+        return try RegistrationContact(address: contact(), instance: offersOutbound ? instanceID : nil)
+    }
+
+    /// Store the externally visible signalling endpoint for this TLS flow only. RTP uses its own address.
+    private func learnMapping(from response: SIPMessage, rewriteContact: Bool) -> Bool {
+        guard let info = connectionInfo else { return false }
+        let local = RegistrationEndpoint(address: info.localAddress, port: info.localPort)
+        let sentBy = viaEndpoint ?? local
+        guard let observed = sentBy.observed(in: response) else { return false }
+        let peer = info.remoteAddress ?? account.host
+        if observed.canReplace(sentBy, peer: peer) { viaEndpoint = observed }
+        guard rewriteContact, observed.canReplace(contactEndpoint ?? local, peer: peer) else { return false }
+        contactEndpoint = observed
+        return true
+    }
+
+    private func registrationExpiry(_ response: SIPMessage, for contact: RegistrationContact, requested: Int) throws -> Int {
+        let contacts = response.values(for: "Contact").flatMap(Self.headerList)
+        let binding = try Self.addressURI(contact.address)
+        let own = contacts.first { value in
+            if let instance = contact.instance, let identifier = Self.parameter("+sip.instance", in: value),
+               let regID = Self.parameter("reg-id", in: value) {
+                return identifier.lowercased() == "<urn:uuid:\(instance.uuidString.lowercased())>" && regID == "1"
+            }
+            guard let uri = try? Self.addressURI(value) else { return false }
+            return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
+                uri.isSecure == binding.isSecure &&
+                Self.parameter("transport", in: uri.rawValue)?.lowercased() == Self.parameter("transport", in: binding.rawValue)?.lowercased()
+        }
+        // Some registrars rewrite the Contact. A single returned address can supply its expiry.
+        let single = contacts.count == 1 ? contacts.first : nil
+        let matched = own ?? single.flatMap { Self.parameter("+sip.instance", in: $0) == nil ? $0 : nil }
+        let text = matched.flatMap { Self.parameter("expires", in: $0) } ?? response["Expires"]
+        guard let text else { return requested }
+        guard let seconds = Int(text), (1...86_400).contains(seconds) else {
+            throw SIPKitError.invalidMessage("Invalid registration expiry")
+        }
+        return seconds
+    }
+
     private func performRegistration(expires: Int) async throws -> Int {
         guard (0...86_400).contains(expires) else { throw SIPKitError.invalidState("Invalid registration expiry") }
         let operation = registrationOperationID
-        var desired = expires, authorization: [String: String] = [:], nonces: [String: UInt32] = [:]
-        var attempts = 0
-        while attempts < 4 {
-            attempts += 1
-            registrationCSeq &+= 1
+        var desired = expires, challenges: [String: DigestChallenge] = [:], nonces: [String: UInt32] = [:]
+        var retries = 0, correctedSuccessfulResponse = false
+        while true {
+            try Task.checkCancellation()
+            registrationCSeq = (registrationCSeq + 1) & 0x7fff_ffff
+            let current = try registrationContact()
             var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID, cseq: registrationCSeq,
-                from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
-            let localContact = try contact(), now = ContinuousClock.now
-            registrationContacts = registrationContacts.filter { $0.value > now }
-            var removals = registrationContacts.keys.sorted()
-            request["Expires"] = String(desired); request["Contact"] = nil
-            if desired > 0 {
-                removals.removeAll { $0 == localContact }
-                request["Contact"] = localContact + ";expires=\(desired)"
-                let expiry = now.advanced(by: .seconds(desired))
-                registrationContacts[localContact] = max(registrationContacts[localContact] ?? expiry, expiry)
-            } else if removals.isEmpty { removals = [localContact] }
-            for previous in removals.prefix(32) {
-                request.headers.append(.init("Contact", previous + ";expires=0"))
+                                          from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
+            for (header, challenge) in challenges {
+                let key = header + ":" + challenge.nonce
+                nonces[key, default: 0] += 1
+                request[header] = try account.authorize(challenge, method: "REGISTER", uri: account.registrar, nonceCount: nonces[key]!)
             }
-            for (name, value) in authorization { request[name] = value }
+            let update = registrationContacts.prepare(current, lifetime: desired)
+            request["Expires"] = String(desired)
+            request["Contact"] = nil
+            if desired == 0 { request["Allow"] = nil }
+            if offersOutbound { request["Supported"] = "outbound, path" }
+            request.headers += update.contacts.map { .init("Contact", $0) }
             let response = try await transact(request)
             guard registrationOperationID == operation, !Task.isCancelled else { throw CancellationError() }
-            lastRegistrationStatus = response.status ?? 0
-            if response.status == 401 || response.status == 407 {
-                let proxy = response.status == 407
-                let challenge = try Self.challenge(from: response, proxy: proxy)
-                nonces[challenge.nonce, default: 0] += 1
-                authorization[proxy ? "Proxy-Authorization" : "Authorization"] =
-                    try account.authorize(challenge, method: "REGISTER", uri: account.registrar, nonceCount: nonces[challenge.nonce]!)
-                continue
+            let status = response.status ?? 0
+            lastRegistrationStatus = status
+            if status == 503 || status == 429, let value = response["Retry-After"] {
+                retryAfter = UInt32(value.prefix(while: \.isNumber))
+            } else { retryAfter = nil }
+            if !(200...299).contains(status) {
+                registrationContacts.rejected(update)
+                _ = learnMapping(from: response, rewriteContact: desired > 0 && !outboundNegotiated)
+                retries += 1
+                guard retries <= 3 else { throw Self.responseError(response) }
+                if status == 401 || status == 407 {
+                    let proxy = status == 407
+                    challenges[proxy ? "Proxy-Authorization" : "Authorization"] = try Self.challenge(from: response, proxy: proxy)
+                    continue
+                }
+                if desired > 0, status == 423, let minimum = response["Min-Expires"].flatMap(Int.init),
+                   minimum > desired, minimum <= 86_400 {
+                    minimumRegistrationLifetime = minimum; desired = minimum; continue
+                }
+                if desired > 0, status == 439, offersOutbound {
+                    outboundRejected = true
+                    continue
+                }
+                throw Self.responseError(response)
             }
-            if desired > 0, response.status == 423, let minimum = response["Min-Expires"].flatMap(Int.init), minimum > desired, minimum <= 86_400 { desired = minimum; continue }
-            guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
-            for removed in removals.prefix(32) { registrationContacts.removeValue(forKey: removed) }
-            if removals.count > 32 {
-                attempts = 0; authorization.removeAll()
-                continue
+
+            let outbound = offersOutbound && response.values(for: "Require").flatMap(Self.headerList).contains { $0.lowercased() == "outbound" }
+            let negotiated = desired == 0 ? 0 : try registrationExpiry(response, for: current, requested: desired)
+            let more = registrationContacts.accepted(update, expires: negotiated, outbound: outbound)
+            outboundNegotiated = desired > 0 && outbound
+            let corrected = learnMapping(from: response, rewriteContact: desired > 0 && !outbound && !correctedSuccessfulResponse)
+            if corrected { correctedSuccessfulResponse = true }
+            if more || corrected { continue }
+
+            if desired == 0 { serviceRoutes = [] }
+            else {
+                let routes = response.values(for: "Service-Route").flatMap(Self.headerList)
+                if routes.count <= 32, let parsed = try? routes.map(Self.addressURI) { serviceRoutes = parsed }
             }
-            if desired == 0 { return 0 }
-            let binding = try Self.addressURI(localContact)
-            let ownContact = response.values(for: "Contact").flatMap(Self.headerList).first { value in
-                guard let uri = try? Self.addressURI(value) else { return false }
-                return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
-                    uri.isSecure == binding.isSecure &&
-                    Self.parameter("transport", in: uri.rawValue)?.lowercased() == Self.parameter("transport", in: binding.rawValue)?.lowercased()
+            if let flow = transport as? any SIPOutboundTransport {
+                let timer = response["Flow-Timer"].flatMap(UInt32.init).flatMap { $0 > 0 ? $0 : nil }
+                await flow.setRegistrationKeepAlive(outbound: outboundNegotiated, flowTimer: desired > 0 ? timer : nil)
+                guard registrationOperationID == operation, !Task.isCancelled else { throw CancellationError() }
             }
-            let contactExpires = ownContact.flatMap { Self.parameter("expires", in: $0) }.flatMap(Int.init)
-            let negotiated = contactExpires ?? response["Expires"].flatMap(Int.init) ?? desired
-            guard negotiated > 0, negotiated <= 86_400 else { throw SIPKitError.invalidMessage("Invalid registration expiry") }
-            registrationContacts[localContact] = ContinuousClock.now.advanced(by: .seconds(negotiated))
             return negotiated
         }
-        throw SIPKitError.authentication("Registration challenge limit exceeded")
     }
     private func performOutgoing(_ id: UUID) async {
         do {
@@ -651,11 +729,12 @@ public actor SIPClient {
                     guard var next = records[id] else { return }
                     if next.cancelRequested { finish(id, reason: .cancelled); return }
                     next.localCSeq &+= 1
-                    var retry = try makeRequest("INVITE", uri: next.target, callID: next.call.dialogID, cseq: next.localCSeq,
+                    guard case .request(_, let requestURI) = request.startLine else { return }
+                    var retry = try makeRequest("INVITE", uri: requestURI, callID: next.call.dialogID, cseq: next.localCSeq,
                                                 from: next.localHeader, to: next.remoteHeader)
                     retry.body = request.body; retry["Content-Type"] = "application/sdp"
-                    retry.headers += request.headers.filter { ["authorization", "proxy-authorization"].contains(SIPHeader.canonical($0.name)) }
-                    retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: "INVITE", uri: next.target, nonceCount: UInt32(attempt + 1))
+                    retry.headers += request.headers.filter { ["route", "authorization", "proxy-authorization"].contains(SIPHeader.canonical($0.name)) }
+                    retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: "INVITE", uri: requestURI, nonceCount: UInt32(attempt + 1))
                     next.invite = retry
                     next.receivedProvisional = false; next.cancelSent = false
                     next.remoteSDP = nil; next.codec = nil; next.earlyAnswers.removeAll()
@@ -693,19 +772,29 @@ public actor SIPClient {
         }
     }
 
-    private func makeRequest(_ method: String, uri: SIPURI, callID: String, cseq: UInt32, from: String, to: String) throws -> SIPMessage {
+    private func makeRequest(_ method: String, uri: SIPURI, callID: String, cseq: UInt32, from: String, to: String,
+                             routes: [SIPURI] = []) throws -> SIPMessage {
         guard let info = connectionInfo else { throw SIPKitError.invalidState("No TLS connection") }
-        let address = Self.bracket(info.localAddress)
-        return SIPMessage(.request(method: method, uri: uri), headers: [
-            .init("Via", "SIP/2.0/TLS \(address):\(info.localPort);branch=z9hG4bK\(UUID().uuidString);rport;alias"),
+        let via = viaEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
+        var target = uri, routeSet = routes
+        if let first = routes.first, !first.isLooseRoute {
+            target = routeSet.removeFirst()
+            routeSet.append(uri)
+        }
+        var request = SIPMessage(.request(method: method, uri: target), headers: [
+            .init("Via", "SIP/2.0/TLS \(via.sentBy);branch=z9hG4bK\(UUID().uuidString);rport;alias"),
             .init("Max-Forwards", "70"), .init("From", from), .init("To", to), .init("Call-ID", callID),
             .init("CSeq", "\(cseq) \(method)"), .init("Contact", try contact()), .init("User-Agent", account.userAgent),
             .init("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS")
         ])
+        request.headers += routeSet.map { .init("Route", "<\($0)>") }
+        return request
     }
     private func contact() throws -> String {
         guard let info = connectionInfo, let user = account.identity.user else { throw SIPKitError.invalidState("No contact address") }
-        return "<sip:\(user)@\(Self.bracket(info.localAddress)):\(info.localPort);transport=tls>"
+        let endpoint = contactEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
+        let ob = offersOutbound ? ";ob" : ""
+        return "<sip:\(user)@\(endpoint.sentBy);transport=tls\(ob)>"
     }
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,
                                  allowEnded: Bool = false) async throws -> SIPMessage {
@@ -740,14 +829,8 @@ public actor SIPClient {
         throw SIPKitError.authentication("In-dialog challenge limit exceeded")
     }
     private func dialogRequest(_ method: String, record: Dialog, cseq: UInt32) throws -> SIPMessage {
-        var target = record.target, routes = record.routes
-        if let first = routes.first, !first.rawValue.lowercased().split(separator: ";").dropFirst().contains(where: { $0.split(separator: "=").first == "lr" }) {
-            target = routes.removeFirst(); routes.append(record.target)
-        }
-        var request = try makeRequest(method, uri: target, callID: record.call.dialogID, cseq: cseq,
-                                      from: record.localHeader, to: record.remoteHeader)
-        for route in routes { request.headers.append(.init("Route", "<\(route)>")) }
-        return request
+        try makeRequest(method, uri: record.target, callID: record.call.dialogID, cseq: cseq,
+                        from: record.localHeader, to: record.remoteHeader, routes: record.routes)
     }
     private func sendDialogACK(_ response: SIPMessage, dialog: Dialog) async throws {
         guard let key = AnswerKey(response), let sequence = response.cseq, let transport else { throw SIPKitError.invalidState("No ACK dialog") }
@@ -920,7 +1003,9 @@ public actor SIPClient {
         }?.key
         do {
             if method != "ACK", method != "CANCEL" {
-                let required = message.values(for: "Require").flatMap(Self.headerList).filter { !$0.isEmpty }
+                let required = message.values(for: "Require").flatMap(Self.headerList).filter {
+                    !$0.isEmpty && !($0.lowercased() == "outbound" && outboundNegotiated)
+                }
                 if !required.isEmpty {
                     try await respond(to: message, code: 420, reason: "Bad Extension", unsupported: required)
                     return
