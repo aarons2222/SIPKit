@@ -149,6 +149,17 @@ public actor SIPClient {
         let deadline: Task<Void, Never>
         let generation: UUID
     }
+    private struct SessionSchedule {
+        let timer: SessionTimer
+        let token: UUID
+        let refresh: Task<Void, Never>?
+        let expiry: Task<Void, Never>
+
+        func cancel() {
+            refresh?.cancel()
+            expiry.cancel()
+        }
+    }
     private struct Dialog {
         var call: SIPCall
         var invite: SIPMessage
@@ -173,12 +184,21 @@ public actor SIPClient {
         var established = false
         var negotiationGeneration: UUID?
         var recoveryDeadline: Task<Void, Never>?
+        var proposedSessionTimer: SessionTimer?
+        var sessionSchedule: SessionSchedule?
         var selectedInitialTag: String?
         var earlyAnswers: [String: SessionDescription] = [:]
     }
 
+    private let sessionTimerSleep: @Sendable (Duration) async throws -> Void
+
     public init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
+        self.init(account: account, transportFactory: transportFactory, sessionTimerSleep: { try await Task.sleep(for: $0) })
+    }
+    init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)?,
+         sessionTimerSleep: @escaping @Sendable (Duration) async throws -> Void) {
         self.account = account
+        self.sessionTimerSleep = sessionTimerSleep
         self.transportFactory = transportFactory ?? {
             TLSSIPTransport(host: account.host, port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
         }
@@ -187,7 +207,11 @@ public actor SIPClient {
     public var localConnection: SIPConnectionInfo? { connectionInfo }
     deinit {
         receiveTask?.cancel(); registrationTask?.cancel()
-        for record in records.values { record.answerTimer?.cancel(); record.recoveryDeadline?.cancel() }
+        for record in records.values {
+            record.answerTimer?.cancel()
+            record.recoveryDeadline?.cancel()
+            record.sessionSchedule?.cancel()
+        }
         eventContinuation.finish()
         if let transport { Task { await transport.close() } }
     }
@@ -431,6 +455,8 @@ public actor SIPClient {
         var request = try makeRequest("INVITE", uri: destination, callID: sipID, cseq: 1,
                                      from: "<\(account.identity)>;tag=\(tag)", to: "<\(destination)>", routes: serviceRoutes)
         request.body = try offer.encoded(); request["Content-Type"] = "application/sdp"
+        request["Session-Expires"] = String(SessionTimer.preferred)
+        request["Min-SE"] = String(SessionTimer.minimum)
         let call = SIPCall(id: id, dialogID: sipID, remoteURI: destination, outgoing: true, phase: .dialling)
         records[id] = Dialog(call: call, invite: request, localHeader: request["From"]!, remoteHeader: request["To"]!,
                              target: destination, localCSeq: 1, localSDP: offer)
@@ -466,7 +492,9 @@ public actor SIPClient {
         emit(.callChanged(record.call))
         let response: SIPMessage
         do {
-            response = try await respond(to: record.invite, code: 200, reason: "OK", to: record.localHeader, description: description)
+            response = try await respond(to: record.invite, code: 200, reason: "OK", to: record.localHeader,
+                                         description: description,
+                                         headers: record.proposedSessionTimer?.responseHeaders(to: record.invite) ?? [])
         } catch {
             finish(id, reason: .failure(String(describing: error)))
             throw error
@@ -474,6 +502,8 @@ public actor SIPClient {
         guard let current = records[id], current.endedAt == nil, current.call.phase != .ending,
               current.remoteCSeq == record.remoteCSeq else { return }
         records[id]?.answerResponse = response
+        setSessionTimer(record.proposedSessionTimer, id: id)
+        records[id]?.proposedSessionTimer = nil
         if let remote, let accepted { publishMedia(remote, accepted: accepted, answeringLocally: true, id: id) }
         if current.awaitingACK != nil { scheduleAnswerRetransmission(id) }
     }
@@ -567,11 +597,13 @@ public actor SIPClient {
             try await sendDialogACK(response, dialog: current)
             let remote = try Self.sdp(in: response)
             let media = try AudioSDP.validateAnswer(remote, to: description, codecs: account.codecs)
+            let timer = try SessionTimer.confirmed(by: response)
             guard records[id]?.endedAt == nil, records[id]?.negotiationGeneration == token else { throw CancellationError() }
             records[id]?.localSDP = description; records[id]?.remoteSDP = remote
             if let held { records[id]?.call.localHeld = held }
             records[id]?.call.phase = .active; records[id]?.call.lastStatus = 200
             records[id]?.recoveryDeadline?.cancel(); records[id]?.recoveryDeadline = nil
+            setSessionTimer(timer, id: id)
             publishMedia(remote, accepted: media, id: id)
             if let call = records[id]?.call { emit(.callChanged(call)) }
         } catch {
@@ -761,7 +793,7 @@ public actor SIPClient {
     }
     private func performOutgoing(_ id: UUID) async {
         do {
-            for attempt in 0..<3 {
+            for attempt in 0..<4 {
                 guard let record = records[id], record.endedAt == nil else { return }
                 let request = record.invite
                 let response = try await transact(request, callID: id)
@@ -769,9 +801,9 @@ public actor SIPClient {
                 guard let status = response.status else { throw SIPKitError.invalidMessage("Missing response status") }
                 records[id]?.call.lastStatus = status
                 if status >= 300 { try await sendFailureACK(request: request, response: response) }
-                if (status == 401 || status == 407), attempt < 2 {
-                    let proxy = status == 407
-                    let challenge = try Self.challenge(from: response, proxy: proxy)
+                let challenging = status == 401 || status == 407
+                let minimum = try SessionTimer.retryMinimum(in: response, request: request)
+                if (challenging || minimum != nil), attempt < 3 {
                     guard var next = records[id] else { return }
                     if next.cancelRequested { finish(id, reason: .cancelled); return }
                     next.localCSeq &+= 1
@@ -779,8 +811,17 @@ public actor SIPClient {
                     var retry = try makeRequest("INVITE", uri: requestURI, callID: next.call.dialogID, cseq: next.localCSeq,
                                                 from: next.localHeader, to: next.remoteHeader)
                     retry.body = request.body; retry["Content-Type"] = "application/sdp"
-                    retry.headers += request.headers.filter { ["route", "authorization", "proxy-authorization"].contains(SIPHeader.canonical($0.name)) }
-                    retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: "INVITE", uri: requestURI, nonceCount: UInt32(attempt + 1))
+                    retry.headers += request.headers.filter {
+                        ["route", "authorization", "proxy-authorization", "session-expires", "min-se"]
+                            .contains(SIPHeader.canonical($0.name))
+                    }
+                    if challenging {
+                        let proxy = status == 407
+                        let challenge = try Self.challenge(from: response, proxy: proxy)
+                        retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(
+                            challenge, method: "INVITE", uri: requestURI, nonceCount: UInt32(attempt + 1))
+                    }
+                    if let minimum { SessionTimer.applyMinimum(minimum, to: &retry) }
                     next.invite = retry
                     next.receivedProvisional = false; next.cancelSent = false
                     next.remoteSDP = nil; next.codec = nil; next.earlyAnswers.removeAll()
@@ -799,8 +840,10 @@ public actor SIPClient {
                 else { remote = try Self.sdp(in: response) }
                 guard let offered = dialog.localSDP else { throw SIPKitError.invalidState("Missing local offer") }
                 let media = try AudioSDP.validateAnswer(remote, to: offered, codecs: account.codecs)
+                let timer = try SessionTimer.confirmed(by: response)
                 records[id]?.remoteSDP = remote; records[id]?.call.phase = .active
                 if records[id]?.cancelRequested == true { try await hangUp(id); return }
+                setSessionTimer(timer, id: id)
                 publishMedia(remote, accepted: media, id: id)
                 if let call = records[id]?.call { emit(.callChanged(call)) }; return
             }
@@ -831,8 +874,9 @@ public actor SIPClient {
             .init("Via", "SIP/2.0/TLS \(via.sentBy);branch=z9hG4bK\(UUID().uuidString);rport;alias"),
             .init("Max-Forwards", "70"), .init("From", from), .init("To", to), .init("Call-ID", callID),
             .init("CSeq", "\(cseq) \(method)"), .init("Contact", try contact()), .init("User-Agent", account.userAgent),
-            .init("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS")
+            .init("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE")
         ])
+        if SessionTimer.methods.contains(method) { request["Supported"] = "timer" }
         request.headers += routeSet.map { .init("Route", "<\($0)>") }
         return request
     }
@@ -848,6 +892,10 @@ public actor SIPClient {
             guard var record = records[id], record.endedAt == nil || allowEnded else { throw SIPKitError.invalidState("Dialog ended") }
             record.localCSeq &+= 1; records[id] = record
             var request = try dialogRequest(method, record: record, cseq: record.localCSeq)
+            if SessionTimer.methods.contains(method), let timer = record.sessionSchedule?.timer {
+                request["Session-Expires"] = timer.requestValue
+                request["Min-SE"] = String(SessionTimer.minimum)
+            }
             if let description { request.body = try description.encoded(); request["Content-Type"] = "application/sdp" }
             return request
         }
@@ -858,9 +906,11 @@ public actor SIPClient {
     }
     private func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> SIPMessage {
         var authorization: [String: String] = [:]
-        for attempt in 0..<3 {
+        var retryMinimum: UInt32?
+        for attempt in 0..<4 {
             var request = try make()
             for (name, value) in authorization { request[name] = value }
+            if let retryMinimum { SessionTimer.applyMinimum(retryMinimum, to: &request) }
             let response = try await transact(request, callID: callID)
             if method == "INVITE", let status = response.status, status >= 300 { try await sendFailureACK(request: request, response: response) }
             if response.status == 401 || response.status == 407 {
@@ -868,6 +918,10 @@ public actor SIPClient {
                 let challenge = try Self.challenge(from: response, proxy: proxy)
                 guard case .request(_, let uri) = request.startLine else { throw SIPKitError.invalidState("Missing request URI") }
                 authorization[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: method, uri: uri, nonceCount: UInt32(attempt + 1))
+                continue
+            }
+            if attempt < 3, let minimum = try SessionTimer.retryMinimum(in: response, request: request) {
+                retryMinimum = minimum
                 continue
             }
             return response

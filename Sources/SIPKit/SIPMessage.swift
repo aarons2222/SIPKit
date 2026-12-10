@@ -70,7 +70,7 @@ public struct SIPHeader: Equatable, Sendable {
     static func canonical(_ name: String) -> String {
         let lower = name.lowercased()
         return ["v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact",
-                "l": "content-length", "c": "content-type", "k": "supported", "s": "subject"][lower] ?? lower
+                "l": "content-length", "c": "content-type", "k": "supported", "s": "subject", "x": "session-expires"][lower] ?? lower
     }
 }
 
