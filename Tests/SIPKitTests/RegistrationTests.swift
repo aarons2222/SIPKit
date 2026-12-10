@@ -44,7 +44,7 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(initial.values(for: "Contact") == ["<sip:alice@10.0.0.8:52000;ob>"])
         #expect(initial["Supported"] == nil)
         #expect(initial["Via"]?.hasPrefix("SIP/2.0/TLS ") == true)
-        #expect(initial["Via"]?.hasSuffix(";rport") == true)
+        #expect(initial["Via"]?.hasSuffix(";rport;alias") == true)
 
         let challenge = SIPHeader("WWW-Authenticate", "Digest realm=\"test\",nonce=\"n\",qop=\"auth\"")
         await peer.wire.inject(mapped(initial, status: 401, extra: [challenge]))
@@ -54,7 +54,7 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(authenticated["Supported"] == nil)
         #expect(authenticated["Authorization"]?.contains("nc=00000001") == true)
         #expect(authenticated["Via"]?.hasPrefix("SIP/2.0/TLS 198.51.100.30:51678;") == true)
-        #expect(authenticated["Via"]?.hasSuffix(";rport") == true)
+        #expect(authenticated["Via"]?.hasSuffix(";rport;alias") == true)
         #expect(authenticated["Call-ID"] == initial["Call-ID"])
         #expect(authenticated.cseq?.number == initial.cseq!.number + 1)
         await peer.wire.inject(reply(authenticated))

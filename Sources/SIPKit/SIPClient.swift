@@ -788,9 +788,6 @@ public actor SIPClient {
         request["Contact"] = nil
         if expires == 0 { request["Allow"] = nil }
         if offersOutbound { request["Supported"] = "outbound, path" }
-        if account.registrationMode == .legacyTLSContact, let via = request["Via"], via.hasSuffix(";alias") {
-            request["Via"] = String(via.dropLast(";alias".count))
-        }
         request.headers += contacts.map { .init("Contact", $0) }
         return request
     }
