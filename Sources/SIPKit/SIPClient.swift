@@ -493,20 +493,39 @@ public actor SIPClient {
 
     private func removeRegistrationForHandoff() async throws {
         // A suspended or unreachable connection must not hold the next account's setup.
+        let expiresAt = ContinuousClock.now + .seconds(3)
         let deadline = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            do { try await Task.sleep(until: expiresAt, clock: .continuous) } catch { return }
             guard !Task.isCancelled else { return }
             await self?.disconnect()
         }
         defer { deadline.cancel() }
-        // A lost transport can still have a live binding at the registrar.
-        if transport == nil || transport is any SIPHandoffTransport {
-            try await unregister()
-            deadline.cancel()
-            if let handoff = transport as? any SIPHandoffTransport { await handoff.retainForAccountSwitch() }
-        } else {
+
+        if let transport, !(transport is any SIPHandoffTransport) {
             try await sendHandoffRemoval()
+            return
         }
+
+        let startedOnPooledTransport = transport != nil
+        let originalConnection = connectionGeneration
+        // An explicit disconnect invalidates this intent and prevents reopening TLS.
+        setRegistrationIntent(false)
+        let removalIntent = registrationIntent
+        do {
+            try await unregister()
+        } catch {
+            guard startedOnPooledTransport, !registrationContacts.isEmpty,
+                  registrationIntent == removalIntent, ContinuousClock.now < expiresAt else { throw error }
+            // A failed write can report a broken connection before its receive stream closes.
+            if let failure = error as? SIPKitError, case .transport = failure {
+                await connectionLost(String(describing: failure), generation: originalConnection)
+            }
+            guard transport == nil, registrationIntent == removalIntent,
+                  ContinuousClock.now < expiresAt else { throw error }
+            try await unregister()
+        }
+        deadline.cancel()
+        if let handoff = transport as? any SIPHandoffTransport { await handoff.retainForAccountSwitch() }
     }
 
     private func sendHandoffRemoval() async throws {

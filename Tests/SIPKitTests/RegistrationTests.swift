@@ -7,12 +7,19 @@ private actor FlowPeer: SIPOutboundTransport {
     nonisolated var messages: AsyncThrowingStream<SIPMessage, Error> { wire.messages }
     private(set) var outbound = false
     private(set) var timer: UInt32?
+    private let failsRemovalWrite: Bool
 
-    init(_ address: String = "10.0.0.8", port: UInt16 = 52000) {
+    init(_ address: String = "10.0.0.8", port: UInt16 = 52000, failsRemovalWrite: Bool = false) {
         wire = TestTransport(info: .init(localAddress: address, localPort: port))
+        self.failsRemovalWrite = failsRemovalWrite
     }
     func connect() async -> SIPConnectionInfo { await wire.connect() }
-    func send(_ message: SIPMessage) async throws { try await wire.send(message) }
+    func send(_ message: SIPMessage) async throws {
+        if failsRemovalWrite, message.method == "REGISTER", message["Expires"] == "0" {
+            throw SIPKitError.transport("Registration removal write failed")
+        }
+        try await wire.send(message)
+    }
     func close() async { await wire.close() }
     func setRegistrationKeepAlive(outbound: Bool, flowTimer: UInt32?) { self.outbound = outbound; timer = flowTimer }
 }
@@ -395,9 +402,14 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await next.close()
     }
 
-    @Test(arguments: [true, false])
-    func pooledAccountHandoffReconnectsAfterTransportLoss(_ registrarConfirmsRemoval: Bool) async throws {
-        let first = FlowPeer(), replacement = FlowPeer(port: 52001)
+    enum TransportLossTiming: CaseIterable, Sendable { case beforeRemoval, duringRemoval, writingRemoval }
+
+    @Test(arguments: TransportLossTiming.allCases, [true, false])
+    func pooledAccountHandoffReconnectsAfterTransportLoss(
+        _ timing: TransportLossTiming, _ registrarConfirmsRemoval: Bool
+    ) async throws {
+        let first = FlowPeer(failsRemovalWrite: timing == .writingRemoval)
+        let replacement = FlowPeer(port: 52001)
         let transports = FlowSequence([first, replacement])
         let pool = SIPTLSConnectionPool { _ in transports.next() }
         var settings = try flowAccount()
@@ -411,14 +423,22 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await first.wire.inject(reply(binding))
         try await registration.value
 
-        await first.wire.failConnection()
-        for await event in client.events {
-            if case .disconnected = event { break }
+        if timing == .beforeRemoval {
+            await first.wire.failConnection()
+            for await event in client.events {
+                if case .disconnected = event { break }
+            }
+            #expect(await client.localConnection == nil)
         }
-        #expect(await client.localConnection == nil)
 
         let started = ContinuousClock.now
         let retirement = Task { try await client.retireForAccountSwitch() }
+        if timing == .duringRemoval {
+            let originalRemoval = try await first.wire.next(1)
+            #expect(originalRemoval["Expires"] == "0")
+            #expect(originalRemoval.values(for: "Contact") == binding.values(for: "Contact"))
+            await first.wire.failConnection()
+        }
         let removal = try await replacement.wire.next(0)
         #expect(removal["Expires"] == "0")
         #expect(removal.values(for: "Contact") == binding.values(for: "Contact"))
@@ -440,6 +460,7 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
             await #expect(throws: (any Error).self) { try await retirement.value }
             #expect(started.duration(to: .now) < .seconds(10))
         }
+        #expect(await first.wire.closed)
         #expect(await replacement.wire.closed)
     }
 
