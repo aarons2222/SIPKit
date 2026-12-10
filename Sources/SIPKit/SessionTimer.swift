@@ -44,7 +44,21 @@ struct SessionTimer: Equatable, Sendable {
 
     var requestValue: String { "\(interval);refresher=\(localRefreshes ? "uac" : "uas")" }
 
-    static func minSE(_ message: SIPMessage) throws -> UInt32? {
+    static func retryMinimum(in response: SIPMessage, request: SIPMessage) throws -> UInt32? {
+        guard response.status == 422, let method = request.method, methods.contains(method),
+              let minimum = try minSE(response), minimum >= Self.minimum,
+              minimum > (try minSE(request) ?? 0),
+              minimum > (try sessionExpires(request)?.interval ?? 0) else { return nil }
+        return minimum
+    }
+
+    static func applyMinimum(_ minimum: UInt32, to request: inout SIPMessage) {
+        let refresher = request["Session-Expires"].flatMap { SIPClient.parameter("refresher", in: $0) }
+        request["Min-SE"] = String(minimum)
+        request["Session-Expires"] = String(minimum) + (refresher.map { ";refresher=\($0)" } ?? "")
+    }
+
+    private static func minSE(_ message: SIPMessage) throws -> UInt32? {
         try intervalHeader("Min-SE", message: message)?.interval
     }
 

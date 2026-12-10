@@ -1104,7 +1104,9 @@ public actor SIPClient {
         do {
             if method != "ACK", method != "CANCEL" {
                 let required = message.values(for: "Require").flatMap(Self.headerList).filter {
-                    !$0.isEmpty && !($0.lowercased() == "outbound" && outboundNegotiated)
+                    let tag = $0.lowercased()
+                    return !tag.isEmpty && !(tag == "outbound" && outboundNegotiated)
+                        && !(tag == "timer" && SessionTimer.methods.contains(method))
                 }
                 if !required.isEmpty {
                     try await respond(to: message, code: 420, reason: "Bad Extension", unsupported: required)
@@ -1114,8 +1116,11 @@ public actor SIPClient {
             switch method {
             case "OPTIONS": try await respond(to: message, code: 200, reason: "OK")
             case "INVITE":
-                if let matched { try await receiveReinvite(message, id: matched) }
+                if let matched { try await receiveSessionRefresh(message, id: matched, isInvite: true) }
                 else { try await receiveInvite(message) }
+            case "UPDATE":
+                guard let matched else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
+                try await receiveSessionRefresh(message, id: matched, isInvite: false)
             case "ACK":
                 if let id = matched { receiveAnswerACK(message, id: id, sequence: sequence.number) }
             case "CANCEL":
@@ -1139,6 +1144,9 @@ public actor SIPClient {
                 _ = try? await respond(to: message, code: 200, reason: "OK")
             default: try await respond(to: message, code: 405, reason: "Method Not Allowed")
             }
+        } catch SessionTimer.NegotiationError.intervalTooSmall(let minimum) {
+            _ = try? await respond(to: message, code: 422, reason: "Session Interval Too Small",
+                                  headers: [.init("Min-SE", String(minimum))])
         } catch {
             if method != "ACK" { _ = try? await respond(to: message, code: 488, reason: "Not Acceptable Here") }
         }
@@ -1153,6 +1161,7 @@ public actor SIPClient {
         }
         let offer = try message.body.isEmpty ? nil : Self.sdp(in: message)
         if let offer { _ = try AudioSDP.parameters(in: offer, codecs: account.codecs) }
+        let timer = try SessionTimer.accepting(message)
         let id = UUID(), local = message["To"]! + ";tag=" + UUID().uuidString
         var call = SIPCall(id: id, dialogID: message["Call-ID"]!, remoteURI: try Self.addressURI(from), outgoing: false, phase: .incoming)
         if let start = from.firstIndex(of: "<") {
@@ -1162,7 +1171,7 @@ public actor SIPClient {
         let routes = try message.values(for: "Record-Route").flatMap(Self.headerList).map(Self.addressURI)
         records[id] = Dialog(call: call, invite: message, localHeader: local, remoteHeader: from,
             target: try Self.addressURI(contact), routes: routes, localCSeq: UInt32.random(in: 1...1_000_000),
-            remoteCSeq: message.cseq!.number, remoteSDP: offer)
+            remoteCSeq: message.cseq!.number, remoteSDP: offer, proposedSessionTimer: timer)
         do { try await respond(to: message, code: 100, reason: "Trying") }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
         if let current = records[id], current.endedAt == nil { emit(.callChanged(current.call)) }
@@ -1170,7 +1179,8 @@ public actor SIPClient {
     private func receiveAnswerACK(_ message: SIPMessage, id: UUID, sequence: UInt32) {
         guard var record = records[id], record.endedAt == nil, record.awaitingACK == sequence else { return }
         record.answerTimer?.cancel(); record.answerTimer = nil; record.awaitingACK = nil
-        record.offerPending = false
+        record.answerResponse = nil; record.offerPending = false
+        if record.call.phase != .ending { record.call.phase = .active }
         if record.awaitingSDPAnswer {
             do {
                 guard let local = record.localSDP else { throw SIPKitError.invalidSDP("Missing local offer") }
@@ -1179,45 +1189,68 @@ public actor SIPClient {
                 record.remoteSDP = remote; record.awaitingSDPAnswer = false
                 records[id] = record
                 publishMedia(remote, accepted: media, id: id)
-                // Media publication updates the dialog's codec and hold status.
-                record = records[id]!
             } catch {
                 finish(id, reason: .failure("Invalid SDP answer in ACK"))
                 Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) }
                 return
             }
-        }
-        if record.call.phase != .ending { record.call.phase = .active }
-        records[id] = record
-        emit(.callChanged(record.call))
+        } else { records[id] = record }
+        if let call = records[id]?.call { emit(.callChanged(call)) }
     }
-    private func receiveReinvite(_ message: SIPMessage, id: UUID) async throws {
-        guard var record = records[id], record.endedAt == nil, record.call.phase == .active else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
-        guard !record.offerPending else { try await respond(to: message, code: 491, reason: "Request Pending"); return }
-        guard message.cseq!.number > record.remoteCSeq, let local = record.localSDP else { try await respond(to: message, code: 500, reason: "CSeq Out Of Order"); return }
-        let remote = try Self.sdp(in: message)
-        let localParameters = try AudioSDP.parameters(in: local)
-        var answer = try AudioSDP.answer(to: remote, address: localParameters.address, port: localParameters.port,
-                                       sessionID: local.sessionID, version: local.version &+ 1, codecs: account.codecs)
-        if record.call.localHeld { answer = answer.withDirection(.inactive) }
-        let accepted = try AudioSDP.validateAnswer(answer, to: remote, codecs: account.codecs)
-        record.remoteCSeq = message.cseq!.number; record.awaitingACK = message.cseq!.number
-        record.remoteSDP = remote; record.localSDP = answer; record.offerPending = true
+    private func receiveSessionRefresh(_ message: SIPMessage, id: UUID, isInvite: Bool) async throws {
+        guard var record = records[id], record.endedAt == nil, record.established,
+              [.active, .connecting].contains(record.call.phase) else {
+            try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return
+        }
+        guard !record.offerPending, record.awaitingACK == nil else {
+            try await respond(to: message, code: 491, reason: "Request Pending"); return
+        }
+        guard let sequence = message.cseq?.number, sequence > record.remoteCSeq, let local = record.localSDP else {
+            try await respond(to: message, code: 500, reason: "CSeq Out Of Order"); return
+        }
+        record.remoteCSeq = sequence
+        records[id] = record
+        let timer = try SessionTimer.accepting(message)
+        let remote = try message.body.isEmpty ? nil : Self.sdp(in: message)
+        var description: SessionDescription? = isInvite ? local : nil
+        var accepted: AudioMediaParameters?
+        if let remote {
+            let localParameters = try AudioSDP.parameters(in: local)
+            var answer = try AudioSDP.answer(to: remote, address: localParameters.address, port: localParameters.port,
+                                            sessionID: local.sessionID, version: local.version &+ 1, codecs: account.codecs)
+            if record.call.localHeld { answer = answer.withDirection(.inactive) }
+            accepted = try AudioSDP.validateAnswer(answer, to: remote, codecs: account.codecs)
+            description = answer
+            record.remoteSDP = remote
+            record.localSDP = answer
+        }
+        record.awaitingACK = isInvite ? sequence : nil
+        record.awaitingSDPAnswer = isInvite && remote == nil
+        record.offerPending = true
         if let contact = message["Contact"] { record.target = try Self.addressURI(contact) }
         records[id] = record
         let response: SIPMessage
-        do { response = try await respond(to: message, code: 200, reason: "OK", to: record.localHeader, description: answer) }
+        do {
+            response = try await respond(to: message, code: 200, reason: "OK", to: record.localHeader,
+                                         description: description, headers: timer?.responseHeaders(to: message) ?? [])
+        }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
         guard let current = records[id], current.endedAt == nil, current.call.phase != .ending,
               current.remoteCSeq == record.remoteCSeq else { return }
-        records[id]?.answerResponse = response
-        if current.awaitingACK != nil { scheduleAnswerRetransmission(id) }
-        publishMedia(remote, accepted: accepted, answeringLocally: true, id: id)
-        if let call = records[id]?.call { emit(.callChanged(call)) }
+        setSessionTimer(timer, id: id)
+        if current.awaitingACK != nil {
+            records[id]?.answerResponse = response
+            scheduleAnswerRetransmission(id)
+        } else if !isInvite { records[id]?.offerPending = false }
+        if let remote, let accepted {
+            publishMedia(remote, accepted: accepted, answeringLocally: true, id: id)
+            if let call = records[id]?.call { emit(.callChanged(call)) }
+        }
     }
     @discardableResult
     private func respond(to request: SIPMessage, code: Int, reason: String, to: String? = nil,
-                         description: SessionDescription? = nil, unsupported: [String] = []) async throws -> SIPMessage {
+                         description: SessionDescription? = nil, unsupported: [String] = [],
+                         headers: [SIPHeader] = []) async throws -> SIPMessage {
         var response = SIPMessage(.response(status: code, reason: reason))
         response.headers = request.headers.filter { ["via", "from", "to", "call-id", "cseq", "record-route"].contains(SIPHeader.canonical($0.name)) }
         if let to { response["To"] = to }
@@ -1225,8 +1258,12 @@ public actor SIPClient {
             response["To"] = address + ";tag=" + UUID().uuidString
         }
         if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
-        response["User-Agent"] = account.userAgent; response["Allow"] = "INVITE, ACK, CANCEL, BYE, OPTIONS"
-        if code >= 200, request.method == "INVITE", code < 300 { response["Contact"] = try contact() }
+        response["User-Agent"] = account.userAgent; response["Allow"] = "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE"
+        if (200...299).contains(code), let method = request.method, SessionTimer.methods.contains(method) {
+            response["Contact"] = try contact()
+            response["Supported"] = "timer"
+        }
+        response.headers += headers
         if let description { response.body = try description.encoded(); response["Content-Type"] = "application/sdp" }
         guard let transport else { throw SIPKitError.transport("No active SIP transport") }
         let key = Self.transactionKey(request)
@@ -1269,10 +1306,50 @@ public actor SIPClient {
         try? await sendWithDeadline(response, over: transport)
         return records[id]?.awaitingACK == sequence && records[id]?.endedAt == nil
     }
+    private func setSessionTimer(_ timer: SessionTimer?, id: UUID) {
+        guard records[id]?.endedAt == nil else { return }
+        records[id]?.sessionSchedule?.cancel()
+        records[id]?.sessionSchedule = nil
+        guard let timer else { return }
+        let token = UUID(), sleep = sessionTimerSleep
+        let expiry = Task { [weak self] in
+            do { try await sleep(.seconds(timer.interval)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.expireSession(id, token: token)
+        }
+        let refresh: Task<Void, Never>? = timer.localRefreshes ? Task { [weak self] in
+            var delay = Duration.seconds(Double(timer.interval) / 2)
+            while !Task.isCancelled {
+                do { try await sleep(delay) } catch { return }
+                guard !Task.isCancelled, let self, let retry = await self.refreshSession(id, token: token) else { return }
+                delay = retry
+            }
+        } : nil
+        records[id]?.sessionSchedule = SessionSchedule(timer: timer, token: token, refresh: refresh, expiry: expiry)
+    }
+    private func refreshSession(_ id: UUID, token: UUID) async -> Duration? {
+        guard let record = records[id], record.endedAt == nil, record.sessionSchedule?.token == token,
+              let description = record.localSDP else { return nil }
+        guard record.call.phase == .active, !record.offerPending, record.awaitingACK == nil else { return .seconds(1) }
+        do {
+            try await negotiate(id, description: description, held: nil)
+        } catch SIPKitError.sipResponse(491, _) {
+            // RFC 3261 assigns different back-off windows to the two dialog participants.
+            return record.call.outgoing ? .milliseconds(Int.random(in: 2100...4000)) : .milliseconds(Int.random(in: 0...2000))
+        } catch {}
+        return nil
+    }
+    private func expireSession(_ id: UUID, token: UUID) {
+        guard records[id]?.sessionSchedule?.token == token else { return }
+        finish(id, reason: .failure("SIP session refresh expired"))
+        // finish cancels the timer task. Send BYE from a separate task.
+        Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) }
+    }
     private func finish(_ id: UUID, reason: SIPCallEndReason) {
         guard var record = records[id], record.endedAt == nil else { return }
         record.answerTimer?.cancel(); record.answerTimer = nil; record.endedAt = .now
         record.recoveryDeadline?.cancel(); record.recoveryDeadline = nil
+        record.sessionSchedule?.cancel(); record.sessionSchedule = nil
         if case .failure = reason, record.call.lastStatus < 300 { record.call.lastStatus = 503 }
         record.awaitingACK = nil; record.answerResponse = nil
         record.call.endReason = reason
