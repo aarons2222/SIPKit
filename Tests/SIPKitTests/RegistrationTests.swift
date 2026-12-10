@@ -34,6 +34,72 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
 }
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct RegistrationTests {
+    @Test func legacyTLSRegistrationMatchesChallengeRefreshAndRemoval() async throws {
+        var account = try flowAccount("alice")
+        account.registrationMode = .legacyTLSContact
+        let peer = FlowPeer(), client = SIPClient(account: account, transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let initial = try await peer.wire.next(0)
+        #expect(initial["Expires"] == "300")
+        #expect(initial.values(for: "Contact") == ["<sip:alice@10.0.0.8:52000;ob>"])
+        #expect(initial["Supported"] == nil)
+        #expect(initial["Via"]?.hasPrefix("SIP/2.0/TLS ") == true)
+        #expect(initial["Via"]?.hasSuffix(";rport") == true)
+
+        let challenge = SIPHeader("WWW-Authenticate", "Digest realm=\"test\",nonce=\"n\",qop=\"auth\"")
+        await peer.wire.inject(mapped(initial, status: 401, extra: [challenge]))
+        let authenticated = try await peer.wire.next(1)
+        let contact = "<sip:alice@198.51.100.30:51678;transport=TLS;ob>"
+        #expect(authenticated.values(for: "Contact") == [contact])
+        #expect(authenticated["Supported"] == nil)
+        #expect(authenticated["Authorization"]?.contains("nc=00000001") == true)
+        #expect(authenticated["Via"]?.hasPrefix("SIP/2.0/TLS 198.51.100.30:51678;") == true)
+        #expect(authenticated["Via"]?.hasSuffix(";rport") == true)
+        #expect(authenticated["Call-ID"] == initial["Call-ID"])
+        #expect(authenticated.cseq?.number == initial.cseq!.number + 1)
+        await peer.wire.inject(reply(authenticated))
+        try await registration.value
+        #expect(await !peer.outbound)
+
+        let renewal = Task { try await client.register() }
+        let refresh = try await peer.wire.next(2)
+        #expect(refresh.values(for: "Contact") == [contact])
+        #expect(refresh["Supported"] == nil)
+        await peer.wire.inject(reply(refresh))
+        try await renewal.value
+
+        let retirement = Task { try await client.retire() }
+        let removal = try await peer.wire.next(3)
+        #expect(removal["Expires"] == "0")
+        #expect(removal.values(for: "Contact") == [contact])
+        #expect(removal["Supported"] == nil)
+        await peer.wire.inject(mapped(removal, status: 401, extra: [challenge]))
+        let authenticatedRemoval = try await peer.wire.next(4)
+        #expect(authenticatedRemoval["Expires"] == "0")
+        #expect(authenticatedRemoval.values(for: "Contact") == [contact])
+        #expect(authenticatedRemoval["Authorization"] != nil)
+        await peer.wire.inject(reply(authenticatedRemoval))
+        try await retirement.value
+        #expect(await peer.wire.closed)
+    }
+
+    @Test func legacyTLSRegistrationDoesNotChangeDialogContact() async throws {
+        var account = try flowAccount("alice")
+        account.registrationMode = .legacyTLSContact
+        let peer = FlowPeer(), client = SIPClient(account: account, transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let request = try await peer.wire.next(0)
+        await peer.wire.inject(reply(request))
+        try await registration.value
+
+        let destination = try SIPURI("sip:bob@example.test")
+        _ = try await client.dial(destination, offer: OpusSDP.offer(address: "10.0.0.8", port: 40200))
+        let invite = try await peer.wire.next(1)
+        #expect(invite["Contact"] == "<sip:alice@10.0.0.8:52000;transport=tls;ob>")
+        #expect(invite["Via"]?.hasSuffix(";rport;alias") == true)
+        await client.disconnect()
+    }
+
     @Test func authenticatedRegistrationRefreshAndRemovalUseTheSameInstance() async throws {
         let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
         let task = Task { try await client.register() }

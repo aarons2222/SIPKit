@@ -13,6 +13,14 @@ private struct UnconfirmedRegistration: Error, CustomStringConvertible {
     let description: String
 }
 
+/// Controls how a registration advertises its contact to the registrar.
+public enum SIPRegistrationMode: Sendable, Equatable {
+    /// Offer SIP Outbound when the transport supports it.
+    case automatic
+    /// Use a legacy TLS contact without SIP Outbound flow identifiers.
+    case legacyTLSContact
+}
+
 public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let identity: SIPURI
     public let registrar: SIPURI
@@ -21,6 +29,7 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     public let host: String
     public let port: UInt16
     public var registrationLifetime: Int = 300
+    public var registrationMode: SIPRegistrationMode = .automatic
     /// Overrides the stable installation UUID shared by this app's outbound SIP registrations.
     public var registrationInstanceID: UUID?
     public var userAgent = "SIPKit/0.1"
@@ -700,9 +709,18 @@ public actor SIPClient {
         return Double(max(5, min(requested, expires - 5)))
     }
 
-    private var offersOutbound: Bool { transport is any SIPOutboundTransport && !outboundRejected }
+    private var transportOffersOutbound: Bool { transport is any SIPOutboundTransport && !outboundRejected }
+    private var offersOutbound: Bool { account.registrationMode == .automatic && transportOffersOutbound }
 
     private func registrationContact() throws -> RegistrationContact {
+        if account.registrationMode == .legacyTLSContact {
+            guard let info = connectionInfo, let user = account.identity.user else {
+                throw SIPKitError.invalidState("No contact address")
+            }
+            let endpoint = contactEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
+            let transportParameter = contactEndpoint == nil ? "" : ";transport=TLS"
+            return RegistrationContact(address: "<sip:\(user)@\(endpoint.sentBy)\(transportParameter);ob>", flow: nil)
+        }
         let identifiesFlow = offersOutbound && !legacyMappedContact
         if identifiesFlow, outboundLease == nil {
             let instance = try account.registrationInstanceID ?? RegistrationIdentity.load()
@@ -770,6 +788,9 @@ public actor SIPClient {
         request["Contact"] = nil
         if expires == 0 { request["Allow"] = nil }
         if offersOutbound { request["Supported"] = "outbound, path" }
+        if account.registrationMode == .legacyTLSContact, let via = request["Via"], via.hasSuffix(";alias") {
+            request["Via"] = String(via.dropLast(";alias".count))
+        }
         request.headers += contacts.map { .init("Contact", $0) }
         return request
     }
@@ -943,7 +964,7 @@ public actor SIPClient {
     private func contact() throws -> String {
         guard let info = connectionInfo, let user = account.identity.user else { throw SIPKitError.invalidState("No contact address") }
         let endpoint = contactEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
-        let ob = offersOutbound ? ";ob" : ""
+        let ob = transportOffersOutbound ? ";ob" : ""
         return "<sip:\(user)@\(endpoint.sentBy);transport=tls\(ob)>"
     }
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,
