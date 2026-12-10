@@ -66,7 +66,9 @@ Hanging up an established call ends local media immediately. The asynchronous `h
 
 Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMedia provides `RTPAudioSession` and the codecs. SIPKitAudio provides microphone capture and playback. SIPKitCallKit connects system audio activation to the selected media session. For manual media, advertise the session’s local RTP port, consume the client’s negotiated remote-media event and pass its audio parameters to the session. PCM frames are 960 mono Float samples at 48 kHz. G.711 uses an 8 kHz RTP clock and Opus uses 48 kHz.
 
-For sign-out, call `try await client.retire()`. SIPKit unregisters the idle account, closes its connection and finishes its event stream. If unregistration fails, retirement closes the connection and reports the error. When temporarily switching between signed-in accounts, `retireForAccountSwitch()` sends a single registration removal on the existing connection before closing it. Create a new client for the next account.
+For sign-out, call `try await client.retire()`. SIPKit unregisters the idle account, closes its connection and finishes its event stream. If unregistration fails, retirement closes the connection and reports the error.
+
+For a coordinator that switches between idle accounts, retain one `SIPTLSConnectionPool` and pass `{ pool.transport(for: account) }` as each client's transport factory. Await `retireForAccountSwitch()` before registering the next client. A successful removal lets the next client reuse TLS with the same registrar. A failed removal closes the connection so the next client can open a fresh one.
 
 Calling `register()` explicitly asks the registrar to renew the account. The built-in TLS transport shares an installation identifier across launches and assigns independent flow IDs when two clients overlap for the same account. An app that already owns a stable SIP instance UUID can supply it through `SIPAccount.registrationInstanceID`. Keep each account’s PushKit token registration and incoming-call preference in your app’s sign-in and update flow.
 
