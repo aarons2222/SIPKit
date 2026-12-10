@@ -186,6 +186,7 @@ public actor SIPClient {
         var recoveryDeadline: Task<Void, Never>?
         var proposedSessionTimer: SessionTimer?
         var sessionSchedule: SessionSchedule?
+        var peerAllowsUpdate = false
         var selectedInitialTag: String?
         var earlyAnswers: [String: SessionDescription] = [:]
     }
@@ -403,6 +404,16 @@ public actor SIPClient {
     /// Permanently retires an idle account, removing its SIP registration before closing the connection.
     /// Concurrent registration requests finish or fail before the account is unregistered.
     public func retire() async throws {
+        try await retire(confirmRemoval: true)
+    }
+
+    /// Attempts one removal on the existing flow, then closes the idle client.
+    /// Use for a temporary account handoff. Explicit sign-out should use `retire()`.
+    public func retireForAccountSwitch() async throws {
+        try await retire(confirmRemoval: false)
+    }
+
+    private func retire(confirmRemoval: Bool) async throws {
         if let retirementOperation {
             try await retirementOperation.value
             return
@@ -412,7 +423,11 @@ public actor SIPClient {
         let operation = Task {
             let result: Result<Void, Error>
             do {
-                try await self.unregister()
+                if confirmRemoval {
+                    try await self.unregister()
+                } else {
+                    try await self.sendHandoffRemoval()
+                }
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -425,6 +440,15 @@ public actor SIPClient {
         }
         retirementOperation = operation
         try await operation.value
+    }
+
+    private func sendHandoffRemoval() async throws {
+        setRegistrationIntent(false)
+        cancelRegistrationSchedule()
+        if let inFlight = registrationOperation { _ = try? await inFlight.value }
+        guard let transport, connectionInfo != nil, !registrationContacts.isEmpty else { return }
+        let update = registrationContacts.prepare(try registrationContact(), lifetime: 0)
+        try await sendWithDeadline(makeRegistrationRequest(expires: 0, contacts: update.contacts), over: transport)
     }
 
     public func disconnect() async {
@@ -712,6 +736,18 @@ public actor SIPClient {
         throw UnconfirmedRegistration(description: "The registrar returned no positive registration expiry")
     }
 
+    private func makeRegistrationRequest(expires: Int, contacts: [String]) throws -> SIPMessage {
+        registrationCSeq = (registrationCSeq + 1) & 0x7fff_ffff
+        var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID, cseq: registrationCSeq,
+                                      from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
+        request["Expires"] = String(expires)
+        request["Contact"] = nil
+        if expires == 0 { request["Allow"] = nil }
+        if offersOutbound { request["Supported"] = "outbound, path" }
+        request.headers += contacts.map { .init("Contact", $0) }
+        return request
+    }
+
     private func performRegistration(expires: Int) async throws -> Int {
         guard (0...86_400).contains(expires) else { throw SIPKitError.invalidState("Invalid registration expiry") }
         let operation = registrationOperationID
@@ -719,21 +755,14 @@ public actor SIPClient {
         var retries = 0, correctedSuccessfulResponse = false
         while true {
             try Task.checkCancellation()
-            registrationCSeq = (registrationCSeq + 1) & 0x7fff_ffff
             let current = try registrationContact()
-            var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID, cseq: registrationCSeq,
-                                          from: "<\(account.identity)>;tag=\(registrationTag)", to: "<\(account.identity)>")
+            let update = registrationContacts.prepare(current, lifetime: desired)
+            var request = try makeRegistrationRequest(expires: desired, contacts: update.contacts)
             for (header, challenge) in challenges {
                 let key = header + ":" + challenge.nonce
                 nonces[key, default: 0] += 1
                 request[header] = try account.authorize(challenge, method: "REGISTER", uri: account.registrar, nonceCount: nonces[key]!)
             }
-            let update = registrationContacts.prepare(current, lifetime: desired)
-            request["Expires"] = String(desired)
-            request["Contact"] = nil
-            if desired == 0 { request["Allow"] = nil }
-            if offersOutbound { request["Supported"] = "outbound, path" }
-            request.headers += update.contacts.map { .init("Contact", $0) }
             let response = try await transact(request)
             guard registrationOperationID == operation, !Task.isCancelled else { throw CancellationError() }
             let status = response.status ?? 0
@@ -899,7 +928,8 @@ public actor SIPClient {
             if let description { request.body = try description.encoded(); request["Content-Type"] = "application/sdp" }
             return request
         }
-        if let contact = response["Contact"], method == "INVITE", let status = response.status, (200...299).contains(status) {
+        if let contact = response["Contact"], SessionTimer.methods.contains(method),
+           let status = response.status, (200...299).contains(status) {
             records[id]?.target = try Self.addressURI(contact)
         }
         return response
@@ -1171,7 +1201,8 @@ public actor SIPClient {
         let routes = try message.values(for: "Record-Route").flatMap(Self.headerList).map(Self.addressURI)
         records[id] = Dialog(call: call, invite: message, localHeader: local, remoteHeader: from,
             target: try Self.addressURI(contact), routes: routes, localCSeq: UInt32.random(in: 1...1_000_000),
-            remoteCSeq: message.cseq!.number, remoteSDP: offer, proposedSessionTimer: timer)
+            remoteCSeq: message.cseq!.number, remoteSDP: offer, proposedSessionTimer: timer,
+            peerAllowsUpdate: SessionTimer.allowsUpdate(message))
         do { try await respond(to: message, code: 100, reason: "Trying") }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
         if let current = records[id], current.endedAt == nil { emit(.callChanged(current.call)) }
@@ -1227,6 +1258,7 @@ public actor SIPClient {
         record.awaitingACK = isInvite ? sequence : nil
         record.awaitingSDPAnswer = isInvite && remote == nil
         record.offerPending = true
+        if message["Allow"] != nil { record.peerAllowsUpdate = SessionTimer.allowsUpdate(message) }
         if let contact = message["Contact"] { record.target = try Self.addressURI(contact) }
         records[id] = record
         let response: SIPMessage
@@ -1332,12 +1364,49 @@ public actor SIPClient {
               let description = record.localSDP else { return nil }
         guard record.call.phase == .active, !record.offerPending, record.awaitingACK == nil else { return .seconds(1) }
         do {
-            try await negotiate(id, description: description, held: nil)
+            if record.peerAllowsUpdate {
+                try await refreshWithUpdate(id, token: token)
+            } else {
+                try await negotiate(id, description: description, held: nil)
+            }
+        } catch SIPKitError.sipResponse(let status, _) where record.peerAllowsUpdate && (status == 405 || status == 501) {
+            records[id]?.peerAllowsUpdate = false
+            return .zero
         } catch SIPKitError.sipResponse(491, _) {
             // RFC 3261 assigns different back-off windows to the two dialog participants.
             return record.call.outgoing ? .milliseconds(Int.random(in: 2100...4000)) : .milliseconds(Int.random(in: 0...2000))
         } catch {}
         return nil
+    }
+    private func refreshWithUpdate(_ id: UUID, token: UUID) async throws {
+        let generation = connectionGeneration
+        records[id]?.offerPending = true
+        defer {
+            if records[id]?.sessionSchedule?.token == token, connectionGeneration == generation {
+                records[id]?.offerPending = false
+            }
+        }
+        let response: SIPMessage
+        do {
+            response = try await requestInDialog("UPDATE", id: id)
+        } catch SIPKitError.timedOut {
+            expireSession(id, token: token)
+            return
+        }
+        guard records[id]?.sessionSchedule?.token == token, connectionGeneration == generation else { return }
+        guard let status = response.status, (200...299).contains(status) else {
+            if response.status == 408 || response.status == 481 { expireSession(id, token: token) }
+            throw Self.responseError(response)
+        }
+        do {
+            let timer = try SessionTimer.confirmed(by: response)
+            records[id]?.offerPending = false
+            if response["Allow"] != nil { records[id]?.peerAllowsUpdate = SessionTimer.allowsUpdate(response) }
+            setSessionTimer(timer, id: id)
+        } catch {
+            expireSession(id, token: token)
+            throw error
+        }
     }
     private func expireSession(_ id: UUID, token: UUID) {
         guard records[id]?.sessionSchedule?.token == token else { return }
@@ -1363,6 +1432,7 @@ public actor SIPClient {
         guard let to = response["To"], let contact = response["Contact"] else { throw SIPKitError.invalidMessage("Missing dialog target") }
         var record = original
         record.remoteHeader = to; record.target = try Self.addressURI(contact)
+        record.peerAllowsUpdate = SessionTimer.allowsUpdate(response)
         record.routes = try response.values(for: "Record-Route").flatMap(Self.headerList).reversed().map(Self.addressURI)
         return record
     }

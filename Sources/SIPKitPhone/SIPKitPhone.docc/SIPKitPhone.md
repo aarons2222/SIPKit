@@ -66,7 +66,7 @@ Hanging up an established call ends local media immediately. The asynchronous `h
 
 Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMedia provides `RTPAudioSession` and the codecs. SIPKitAudio provides microphone capture and playback. SIPKitCallKit connects system audio activation to the selected media session. For manual media, advertise the session’s local RTP port, consume the client’s negotiated remote-media event and pass its audio parameters to the session. PCM frames are 960 mono Float samples at 48 kHz. G.711 uses an 8 kHz RTP clock and Opus uses 48 kHz.
 
-When replacing an idle account, call `try await client.retire()`. SIPKit unregisters that account, closes its connection and finishes its event stream. Create a new client for the next account. If unregistration fails, retirement closes the connection and reports the error.
+For sign-out, call `try await client.retire()`. SIPKit unregisters the idle account, closes its connection and finishes its event stream. If unregistration fails, retirement closes the connection and reports the error. When temporarily switching between signed-in accounts, `retireForAccountSwitch()` sends a single registration removal on the existing connection before closing it. Create a new client for the next account.
 
 Calling `register()` explicitly asks the registrar to renew the account. The built-in TLS transport shares an installation identifier across launches and assigns independent flow IDs when two clients overlap for the same account. An app that already owns a stable SIP instance UUID can supply it through `SIPAccount.registrationInstanceID`. Keep each account’s PushKit token registration and incoming-call preference in your app’s sign-in and update flow.
 
@@ -74,7 +74,9 @@ For custom call management, keep one `AudioMuteState` per call and pass it to ea
 
 ### PBX compatibility and recovery
 
-The client uses system-trusted TLS and Digest registration. RTP/AVP audio uses separate UDP ports for RTP and RTCP. Deployments requiring SRTP, ICE, TURN, SIP session timers, PRACK or SIP REFER need additional support. Use a reachable media address or a PBX media relay across NAT.
+The client uses system-trusted TLS and Digest registration. When an incoming INVITE arrives without SDP, SIPKit sends its offer in the 200 OK and waits for the SDP answer in the ACK. It negotiates SIP session refreshes with UPDATE or re-INVITE. RTP/AVP audio uses separate UDP ports for RTP and RTCP. Deployments requiring SRTP, ICE, TURN, PRACK or SIP REFER need additional support. Use a reachable media address or a PBX media relay across NAT.
+
+The TLS transport expects a keep-alive pong on negotiated SIP Outbound flows. If your registrar retains the flow but omits the pong, set `account.tlsKeepAlivePolicy = .sendOnly` on the `SIPAccount` before creating its `SIPClient`.
 
 After a network change, wait for a usable route before calling `recoverConnection()`. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
 

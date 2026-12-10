@@ -52,6 +52,10 @@ struct SessionTimer: Equatable, Sendable {
         return minimum
     }
 
+    static func allowsUpdate(_ message: SIPMessage) -> Bool {
+        message.values(for: "Allow").flatMap(SIPClient.headerList).contains("UPDATE")
+    }
+
     static func applyMinimum(_ minimum: UInt32, to request: inout SIPMessage) {
         let refresher = request["Session-Expires"].flatMap { SIPClient.parameter("refresher", in: $0) }
         request["Min-SE"] = String(minimum)

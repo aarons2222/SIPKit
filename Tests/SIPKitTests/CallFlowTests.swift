@@ -181,8 +181,208 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         var invite = try incoming(); invite["Require"] = "100rel, timer"
         await peer.inject(invite)
         let response = try await peer.next(0)
-        #expect(response.status == 420 && response["Unsupported"] == "100rel, timer")
+        #expect(response.status == 420 && response["Unsupported"] == "100rel")
         #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func offerlessIncomingCallWaitsForMediaInACK() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Content-Type"] = nil
+        invite.body = Data()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        let offer = try await client.audioAnswer(call.id, port: 41000)
+        try await client.answer(call.id, description: offer)
+        let response = try await peer.next(1)
+        try #require(response.status == 200)
+        #expect(try SessionDescription(data: response.body) == offer)
+        #expect(await client.calls.first?.phase == .connecting)
+        #expect(await client.negotiatedCodec(for: call.id) == nil)
+
+        let to = try #require(response["To"])
+        let wrongACK = try inDialog("ACK", invite: invite, to: to, sequence: 41)
+        await peer.inject(wrongACK)
+        var ack = try inDialog("ACK", invite: invite, to: to, sequence: 42)
+        ack.body = try AudioSDP.answer(to: offer, address: "192.0.2.20", port: 42002).encoded()
+        ack["Content-Type"] = "application/sdp"
+        await peer.inject(ack)
+        #expect(try await nextMedia(call.id, events: &events).port == 42002)
+        let connected = try await nextCall(.active, events: &events)
+        #expect(connected.id == call.id)
+        await client.disconnect()
+    }
+
+    @Test func offerlessIncomingCallClosesIfACKHasNoAnswer() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite.body = Data()
+        invite["Content-Type"] = nil
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+        let response = try await peer.next(1)
+        let to = try #require(response["To"])
+        await peer.inject(try inDialog("ACK", invite: invite, to: to, sequence: 42))
+        let failed = try await nextCall(.failed, events: &events)
+        #expect(failed.endReason == .failure("Invalid SDP answer in ACK"))
+        let bye = try await peer.next(2)
+        #expect(bye.method == "BYE")
+        await peer.inject(reply(bye))
+        await client.disconnect()
+    }
+
+    @Test func requiredTimerNegotiatesAndRenewsThroughAnUpdateWithoutSDP() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Require"] = "timer"
+        invite["X"] = "90;refresher=UAC"
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+        let response = try await peer.next(1)
+        #expect(response["Session-Expires"] == "90;refresher=uac")
+        #expect(response["Require"] == "timer")
+        let to = try #require(response["To"])
+        await peer.inject(try inDialog("ACK", invite: invite, to: to, sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+
+        var update = try inDialog("UPDATE", invite: invite, to: to, sequence: 43)
+        update["Session-Expires"] = "180;refresher=uac"
+        await peer.inject(update)
+        let refreshed = try await peer.next(2)
+        #expect(refreshed.status == 200 && refreshed.body.isEmpty)
+        #expect(refreshed["Session-Expires"] == "180;refresher=uac")
+        #expect(await client.calls.first?.phase == .active)
+        await client.disconnect()
+    }
+
+    @Test func shortSessionIntervalCanBeRetriedWithoutPresentingTwoCalls() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Session-Expires"] = "60"
+        await peer.inject(invite)
+        let rejected = try await peer.next(0)
+        #expect(rejected.status == 422 && rejected["Min-SE"] == "90")
+        #expect(await client.calls.isEmpty)
+        var retry = try inDialog("INVITE", invite: invite, to: try #require(invite["To"]), sequence: 43)
+        retry.body = invite.body
+        retry["Content-Type"] = "application/sdp"
+        retry["Session-Expires"] = "90"
+        await peer.inject(retry)
+        _ = try await nextCall(.incoming, events: &events)
+        #expect(await client.calls.count == 1)
+        await client.disconnect()
+    }
+
+    @Test(arguments: [false, true])
+    func outgoingTimerRetries422AndRefreshesAtHalfTheAgreedInterval(peerAllowsUpdate: Bool) async throws {
+        let peer = TestTransport()
+        let (ticks, clock) = AsyncStream<Void>.makeStream()
+        let client = try SIPClient(account: account(), transportFactory: { peer }, sessionTimerSleep: { delay in
+            if delay == .seconds(950) {
+                var iterator = ticks.makeAsyncIterator()
+                _ = await iterator.next()
+            } else { try await Task.sleep(for: delay) }
+        })
+        defer { clock.finish() }
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        let local = try AudioSDP.offer(address: "192.0.2.10", port: 41000)
+        let remote = try AudioSDP.answer(to: local, address: "192.0.2.20", port: 42002).encoded()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: local)
+        let invite = try await peer.next(0)
+        #expect(invite["Supported"] == "timer" && invite["Session-Expires"] == "1800")
+        await peer.inject(reply(invite, status: 422, extra: [.init("Min-SE", "1900")]))
+        #expect(try await peer.next(1).method == "ACK")
+        let retry = try await peer.next(2)
+        #expect(retry.cseq?.number == 2 && retry["Min-SE"] == "1900" && retry["Session-Expires"] == "1900")
+        var headers = [SIPHeader("Session-Expires", "1900;refresher=uac")]
+        if peerAllowsUpdate { headers.append(.init("Allow", "INVITE, ACK, BYE, UPDATE")) }
+        await peer.inject(reply(retry, body: remote, extra: headers))
+        #expect(try await peer.next(3).method == "ACK")
+        _ = try await nextCall(.active, events: &events)
+
+        clock.yield(())
+        let refresh = try await peer.next(4)
+        #expect(refresh.method == (peerAllowsUpdate ? "UPDATE" : "INVITE"))
+        #expect(refresh["Session-Expires"] == "1900;refresher=uac")
+        #expect(refresh["Call-ID"] == invite["Call-ID"] && refresh.cseq?.number == 3)
+        #expect(!peerAllowsUpdate || refresh.body.isEmpty)
+        if peerAllowsUpdate {
+            await peer.inject(reply(refresh, status: 405))
+            let fallback = try await peer.next(5)
+            #expect(fallback.method == "INVITE" && fallback.cseq?.number == 4)
+            await peer.inject(reply(fallback, body: remote, extra: [.init("Session-Expires", "1900;refresher=uas")]))
+            #expect(try await peer.next(6).method == "ACK")
+        } else {
+            await peer.inject(reply(refresh, body: remote, extra: [.init("Session-Expires", "1900;refresher=uas")]))
+            #expect(try await peer.next(5).method == "ACK")
+        }
+        #expect(try await nextCall(.active, events: &events).id == id)
+        await client.disconnect()
+    }
+
+    @Test func offerlessReinviteNegotiatesNewMediaOnlyAfterACK() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+        let answer = try await peer.next(1), to = try #require(answer["To"])
+        #expect(try await nextMedia(call.id, events: &events).port == 40002)
+        await peer.inject(try inDialog("ACK", invite: invite, to: to, sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        await peer.inject(try inDialog("INVITE", invite: invite, to: to, sequence: 43))
+        let refresh = try await peer.next(2)
+        try #require(refresh.status == 200)
+        let offer = try SessionDescription(data: refresh.body)
+        var ack = try inDialog("ACK", invite: invite, to: to, sequence: 43)
+        ack["Content-Type"] = "application/sdp"
+        ack.body = try AudioSDP.answer(to: offer, address: "192.0.2.20", port: 43002).encoded()
+        await peer.inject(ack)
+        #expect(try await nextMedia(call.id, events: &events).port == 43002)
+        #expect(try await nextCall(.active, events: &events).id == call.id)
+        await client.disconnect()
+    }
+
+    @Test func expirySendsByeWhenThePeerDoesNotRefresh() async throws {
+        let peer = TestTransport()
+        let (ticks, clock) = AsyncStream<Void>.makeStream()
+        let client = try SIPClient(account: account(), transportFactory: { peer }, sessionTimerSleep: { delay in
+            if delay == .seconds(90) {
+                var iterator = ticks.makeAsyncIterator()
+                _ = await iterator.next()
+            } else { try await Task.sleep(for: delay) }
+        })
+        defer { clock.finish() }
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Supported"] = "timer"
+        invite["Session-Expires"] = "90;refresher=uac"
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+        let response = try await peer.next(1)
+        await peer.inject(try inDialog("ACK", invite: invite, to: try #require(response["To"]), sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        clock.yield(())
+        let bye = try await peer.next(2)
+        #expect(bye.method == "BYE")
+        await peer.inject(reply(bye))
+        #expect(try await nextCall(.failed, events: &events).endReason == .failure("SIP session refresh expired"))
         await client.disconnect()
     }
 
@@ -322,6 +522,27 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(removal.method == "REGISTER" && removal["Expires"] == "0")
         await peer.inject(reply(removal)); try await retirement.value
         #expect(await peer.closed)
+        await #expect(throws: SIPKitError.self) { try await client.register() }
+    }
+
+    @Test func accountHandoffSendsOnlyOneRemovalOnTheExistingFlow() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let binding = try await peer.next(0)
+        await peer.inject(reply(binding))
+        try await registration.value
+
+        let retirement = Task { try await client.retireForAccountSwitch() }
+        let removal = try await peer.next(1)
+        #expect(removal.method == "REGISTER" && removal["Expires"] == "0")
+        #expect(removal["Contact"] == binding["Contact"])
+        #expect(removal["Call-ID"] == binding["Call-ID"])
+        await peer.inject(reply(removal, status: 401, extra: [
+            .init("WWW-Authenticate", "Digest realm=\"example.com\", nonce=\"test-nonce\"")
+        ]))
+        try await retirement.value
+        #expect(await peer.closed)
+        #expect(await peer.count == 2)
         await #expect(throws: SIPKitError.self) { try await client.register() }
     }
 
