@@ -465,14 +465,31 @@ public actor SIPClient {
         try await retire(confirmRemoval: false)
     }
 
-    private func retire(confirmRemoval: Bool) async throws {
+    /// Retires this account and allows a different account to register once the
+    /// old Contact removal has been sent on a pooled TLS connection. The
+    /// retirement still handles challenges and reports the final outcome.
+    /// Without a live pooled connection, the callback runs after retirement.
+    public func retireForAccountSwitch(registrationMayProceed: @escaping @Sendable () -> Void) async throws {
+        try await retire(confirmRemoval: false, registrationMayProceed: registrationMayProceed)
+    }
+
+    private func retire(confirmRemoval: Bool, registrationMayProceed: (@Sendable () -> Void)? = nil) async throws {
         if let retirementOperation {
+            defer { registrationMayProceed?() }
             try await retirementOperation.value
             return
         }
         guard calls.isEmpty else { throw Self.unregisterBusy }
         retired = true
         let operation = Task {
+            let signalAtCompletion: Bool
+            if let registrationMayProceed, let handoff = self.transport as? any SIPHandoffTransport {
+                signalAtCompletion = await !handoff.prepareRegistrationHandoff(callID: self.registrationID,
+                                                                                onReady: registrationMayProceed)
+            } else {
+                signalAtCompletion = true
+            }
+            defer { if signalAtCompletion { registrationMayProceed?() } }
             let result: Result<Void, Error>
             do {
                 if confirmRemoval { try await self.unregister() }

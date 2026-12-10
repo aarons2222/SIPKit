@@ -376,6 +376,91 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(await expectedPeer.wire.closed)
     }
 
+    @Test(arguments: [true, false])
+    func selectedAccountRegistersBeforePreviousRemovalCompletes(_ confirmRemoval: Bool) async throws {
+        let peer = FlowPeer(), pool = SIPTLSConnectionPool { _ in peer }
+        var settings = try flowAccount("271")
+        settings.registrationMode = .legacyTLSContact
+        settings.transactionTimeout = .seconds(1)
+        let oldAccount = settings
+        let old = SIPClient(account: oldAccount, transportFactory: { pool.transport(for: oldAccount) })
+        let oldRegistration = Task { try await old.register() }
+        let oldContact = try await peer.wire.next(0)
+        await peer.wire.inject(reply(oldContact))
+        try await oldRegistration.value
+
+        let ready = AsyncStream<Void>.makeStream()
+        let retirement = Task { try await old.retireForAccountSwitch { ready.continuation.finish() } }
+        let removal = try await peer.wire.next(1)
+        #expect(removal["Expires"] == "0" && removal["Contact"] == oldContact["Contact"])
+        for await _ in ready.stream {}
+
+        let selectedAccount = try flowAccount("270")
+        let selected = SIPClient(account: selectedAccount, transportFactory: { pool.transport(for: selectedAccount) })
+        let restoration = Task { try await selected.register() }
+        let selectedContact = try await peer.wire.next(2)
+        #expect(selectedContact["To"] == "<sip:270@example.test>")
+        #expect(selectedContact["Call-ID"] != removal["Call-ID"])
+
+        let challenge = SIPHeader("WWW-Authenticate", #"Digest realm="test",nonce="selected",qop="auth""#)
+        await peer.wire.inject(reply(selectedContact, status: 401, extra: [challenge]))
+        let selectedAuth = try await peer.wire.next(3)
+        #expect(selectedAuth["Call-ID"] == selectedContact["Call-ID"])
+        #expect(selectedAuth["Authorization"]?.contains(#"username="270""#) == true)
+
+        if confirmRemoval {
+            let oldChallenge = SIPHeader("WWW-Authenticate", #"Digest realm="test",nonce="old",qop="auth""#)
+            await peer.wire.inject(reply(removal, status: 401, extra: [oldChallenge]))
+            let oldAuth = try await peer.wire.next(4)
+            #expect(oldAuth["Authorization"]?.contains(#"username="271""#) == true)
+            #expect(oldAuth["Call-ID"] == removal["Call-ID"] && oldAuth["Expires"] == "0")
+            await peer.wire.inject(reply(selectedAuth, extra: [.init("Require", "outbound")]))
+            try await restoration.value
+            await peer.wire.inject(reply(oldAuth))
+            try await retirement.value
+        } else {
+            await peer.wire.inject(reply(selectedAuth, extra: [.init("Require", "outbound")]))
+            try await restoration.value
+            await #expect(throws: SIPKitError.timedOut) { try await retirement.value }
+        }
+
+        #expect(await selected.localConnection?.localPort == 52000)
+        #expect(!(await peer.wire.closed))
+        await selected.disconnect()
+        #expect(await peer.wire.closed)
+    }
+
+    @Test func incomingAccountRegistersOnFreshTLSWhileOldRemovalIsPending() async throws {
+        let first = FlowPeer(), replacement = FlowPeer(port: 52001)
+        let transports = FlowSequence([first, replacement])
+        let pool = SIPTLSConnectionPool { _ in transports.next() }
+        let oldAccount = try flowAccount("270")
+        let old = SIPClient(account: oldAccount, transportFactory: { pool.transport(for: oldAccount) })
+        let registration = Task { try await old.register() }
+        let binding = try await first.wire.next(0)
+        await first.wire.inject(reply(binding, extra: [.init("Require", "outbound")]))
+        try await registration.value
+
+        let ready = AsyncStream<Void>.makeStream()
+        let retirement = Task { try await old.retireForAccountSwitch { ready.continuation.finish() } }
+        let removal = try await first.wire.next(1)
+        #expect(removal["Expires"] == "0" && removal["Contact"] == binding["Contact"])
+        for await _ in ready.stream {}
+        await pool.closeIdleConnection()
+
+        let nextAccount = try flowAccount("271")
+        let next = SIPClient(account: nextAccount, transportFactory: { pool.transport(for: nextAccount) })
+        let incoming = Task { try await next.register() }
+        let nextBinding = try await replacement.wire.next(0)
+        #expect(nextBinding["To"] == "<sip:271@example.test>")
+        await replacement.wire.inject(reply(nextBinding, extra: [.init("Require", "outbound")]))
+        try await incoming.value
+        await #expect(throws: (any Error).self) { try await retirement.value }
+        #expect(await first.wire.closed)
+        #expect(await next.localConnection?.localPort == 52001)
+        await next.disconnect()
+    }
+
     @Test func aPreviousAccountInviteIsReportedWithoutReachingTheNewOwner() async throws {
         let peer = FlowPeer(), discarded = InviteDiscardCounter()
         let pool = SIPTLSConnectionPool(onDiscardedPreviousAccountInvite: { discarded.increment() }) { _ in peer }

@@ -1,11 +1,12 @@
 import Foundation
 
 protocol SIPHandoffTransport: SIPOutboundTransport {
+    func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async -> Bool
     func retainForAccountSwitch() async
 }
 
 /// Reuses a TLS connection when one idle, registered account hands off to another at the same registrar.
-/// Only one client can use the connection at a time. Other connection lifecycles still close it.
+/// One account owns the connection while previous accounts may finish removing their registrations.
 public actor SIPTLSConnectionPool {
     struct Endpoint: Equatable, Sendable {
         let host: String
@@ -13,11 +14,17 @@ public actor SIPTLSConnectionPool {
         let keepAlivePolicy: SIPTLSKeepAlivePolicy
     }
 
+    private struct RegistrationHandoff {
+        let callID: String
+        let onReady: @Sendable () -> Void
+    }
+
     private struct Owner {
         let id: UUID
         let user: String?
         let messages: AsyncThrowingStream<SIPMessage, Error>.Continuation
         var retainOnClose = false
+        var handoff: RegistrationHandoff?
     }
 
     private struct Flow {
@@ -25,6 +32,8 @@ public actor SIPTLSConnectionPool {
         let endpoint: Endpoint
         let transport: any SIPOutboundTransport
         var owner: Owner?
+        var retiringOwners: [String: Owner] = [:]
+        var finishedHandoffs: [String] = []
         var previousUser: String?
         var connection: SIPConnectionInfo?
         var receiving: Task<Void, Never>?
@@ -33,6 +42,7 @@ public actor SIPTLSConnectionPool {
 
     private let makeTransport: @Sendable (Endpoint) -> any SIPOutboundTransport
     private let onDiscardedPreviousAccountInvite: (@Sendable () -> Void)?
+    private static let maximumRetiringOwners = 4
     private var flow: Flow?
 
     public init() {
@@ -71,10 +81,11 @@ public actor SIPTLSConnectionPool {
 
     private func connect(_ owner: Owner, endpoint: Endpoint) async throws -> SIPConnectionInfo {
         guard flow?.owner == nil else { throw SIPKitError.invalidState("The TLS connection still has an account") }
-        if flow?.endpoint == endpoint, let connection = flow?.connection {
-            flow?.expiry?.cancel()
-            flow?.expiry = nil
-            flow?.owner = owner
+        if let flow, flow.endpoint == endpoint, let connection = flow.connection,
+           !flow.retiringOwners.values.contains(where: { $0.user == owner.user }) {
+            flow.expiry?.cancel()
+            self.flow?.expiry = nil
+            self.flow?.owner = owner
             return connection
         }
 
@@ -109,13 +120,28 @@ public actor SIPTLSConnectionPool {
     }
 
     private func receive(_ message: SIPMessage, on id: UUID) async {
-        guard let flow, flow.id == id, let owner = flow.owner else { return }
-        if let previous = flow.previousUser, previous != owner.user,
-           case .request("INVITE", let target) = message.startLine,
-           target.user == previous ||
-            (target.user != owner.user && message["To"].flatMap({ try? SIPClient.addressURI($0) })?.user == previous) {
-            onDiscardedPreviousAccountInvite?()
-            return
+        guard let flow, flow.id == id else { return }
+        if message.status != nil, message.cseq?.method == "REGISTER", let callID = message["Call-ID"] {
+            if let retiring = flow.retiringOwners[callID] {
+                if case .dropped = retiring.messages.yield(message) {
+                    await releaseRetiringOwner(callID: callID, error: SIPKitError.transport("SIP receive queue overflow"))
+                }
+                return
+            }
+            if flow.finishedHandoffs.contains(callID) { return }
+        }
+
+        guard let owner = flow.owner else { return }
+        if case .request("INVITE", let target) = message.startLine, target.user != owner.user {
+            let recipient = message["To"].flatMap { try? SIPClient.addressURI($0) }?.user
+            let previousUsers = [flow.previousUser] + flow.retiringOwners.values.map(\.user)
+            if previousUsers.contains(where: { previous in
+                guard let previous, previous != owner.user else { return false }
+                return previous == target.user || previous == recipient
+            }) {
+                onDiscardedPreviousAccountInvite?()
+                return
+            }
         }
         if case .dropped = owner.messages.yield(message) {
             await closeFlow(error: SIPKitError.transport("SIP receive queue overflow"))
@@ -123,8 +149,50 @@ public actor SIPTLSConnectionPool {
     }
 
     private func send(_ message: SIPMessage, owner id: UUID) async throws {
-        guard let flow, flow.owner?.id == id else { throw SIPKitError.transport("The account has no TLS connection") }
-        try await flow.transport.send(message)
+        guard let flow else { throw SIPKitError.transport("The account has no TLS connection") }
+        let removalCallID = Self.registrationRemovalCallID(message)
+        if flow.owner?.id != id {
+            guard let removalCallID, flow.retiringOwners[removalCallID]?.id == id else {
+                throw SIPKitError.transport("The account has no TLS connection")
+            }
+            try await flow.transport.send(message)
+            return
+        }
+
+        guard let handoff = flow.owner?.handoff, handoff.callID == removalCallID else {
+            try await flow.transport.send(message)
+            return
+        }
+        do {
+            try await flow.transport.send(message)
+        } catch {
+            if self.flow?.id == flow.id, self.flow?.owner?.id == id {
+                await closeFlow(error: error)
+            }
+            throw error
+        }
+        guard self.flow?.id == flow.id, var owner = self.flow?.owner, owner.id == id else { return }
+        owner.handoff = nil
+        self.flow?.retiringOwners[handoff.callID] = owner
+        self.flow?.previousUser = owner.user
+        self.flow?.owner = nil
+        scheduleIdleExpiry(for: flow.id)
+        handoff.onReady()
+    }
+
+    private static func registrationRemovalCallID(_ message: SIPMessage) -> String? {
+        guard message.method == "REGISTER", message.cseq?.method == "REGISTER",
+              message.values(for: "Expires") == ["0"] else { return nil }
+        let callIDs = message.values(for: "Call-ID")
+        return callIDs.count == 1 ? callIDs.first : nil
+    }
+
+    private func prepareRegistrationHandoff(owner id: UUID, callID: String, onReady: @escaping @Sendable () -> Void) -> Bool {
+        guard let flow, let owner = flow.owner, owner.id == id, flow.connection != nil,
+              owner.handoff == nil, !callID.isEmpty, flow.retiringOwners[callID] == nil, !flow.finishedHandoffs.contains(callID),
+              flow.retiringOwners.count < Self.maximumRetiringOwners else { return false }
+        self.flow?.owner?.handoff = RegistrationHandoff(callID: callID, onReady: onReady)
+        return true
     }
 
     private func keepAlive(owner id: UUID, outbound: Bool, flowTimer: UInt32?) async {
@@ -133,25 +201,54 @@ public actor SIPTLSConnectionPool {
     }
 
     private func retain(owner id: UUID) {
-        guard flow?.owner?.id == id, flow?.connection != nil else { return }
-        flow?.owner?.retainOnClose = true
+        guard let flow, flow.connection != nil else { return }
+        if flow.owner?.id == id {
+            self.flow?.owner?.retainOnClose = true
+        } else if let callID = flow.retiringOwners.first(where: { $0.value.id == id })?.key {
+            self.flow?.retiringOwners[callID]?.retainOnClose = true
+        }
     }
 
     private func release(owner id: UUID) async {
-        guard let flow, let owner = flow.owner, owner.id == id else { return }
+        guard let flow else { return }
+        if let callID = flow.retiringOwners.first(where: { $0.value.id == id })?.key {
+            await releaseRetiringOwner(callID: callID)
+            return
+        }
+        guard let owner = flow.owner, owner.id == id else { return }
         guard owner.retainOnClose else { await closeFlow(); return }
-        let flowID = flow.id
         self.flow?.previousUser = owner.user
         self.flow?.owner = nil
         owner.messages.finish()
-        self.flow?.expiry = Task { [weak self] in
+        scheduleIdleExpiry(for: flow.id)
+        owner.handoff?.onReady()
+    }
+
+    private func releaseRetiringOwner(callID: String, error: Error? = nil) async {
+        guard let retiring = flow?.retiringOwners.removeValue(forKey: callID) else { return }
+        if flow?.finishedHandoffs.count == Self.maximumRetiringOwners {
+            flow?.finishedHandoffs.removeFirst()
+        }
+        flow?.finishedHandoffs.append(callID)
+        retiring.messages.finish(throwing: error)
+        guard let flow, flow.owner == nil else { return }
+        if retiring.retainOnClose {
+            scheduleIdleExpiry(for: flow.id)
+        } else if flow.retiringOwners.isEmpty {
+            await closeFlow()
+        }
+    }
+
+    private func scheduleIdleExpiry(for id: UUID) {
+        flow?.expiry?.cancel()
+        flow?.expiry = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            await self?.expireIdleFlow(flowID)
+            await self?.expireIdleFlow(id)
         }
     }
 
     private func expireIdleFlow(_ id: UUID) async {
-        guard flow?.id == id, flow?.owner == nil else { return }
+        guard !Task.isCancelled, flow?.id == id, flow?.owner == nil else { return }
         await closeFlow()
     }
 
@@ -166,6 +263,10 @@ public actor SIPTLSConnectionPool {
         flow.receiving?.cancel()
         flow.expiry?.cancel()
         flow.owner?.messages.finish(throwing: error)
+        for retiring in flow.retiringOwners.values {
+            retiring.messages.finish(throwing: error)
+        }
+        flow.owner?.handoff?.onReady()
         return flow.transport
     }
 
@@ -197,6 +298,9 @@ public actor SIPTLSConnectionPool {
         func send(_ message: SIPMessage) async throws { try await pool.send(message, owner: owner.id) }
         func setRegistrationKeepAlive(outbound: Bool, flowTimer: UInt32?) async {
             await pool.keepAlive(owner: owner.id, outbound: outbound, flowTimer: flowTimer)
+        }
+        func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async -> Bool {
+            await pool.prepareRegistrationHandoff(owner: owner.id, callID: callID, onReady: onReady)
         }
         func retainForAccountSwitch() async { await pool.retain(owner: owner.id) }
         func close() async {
