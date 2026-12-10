@@ -32,14 +32,31 @@ public actor SIPTLSConnectionPool {
     }
 
     private let makeTransport: @Sendable (Endpoint) -> any SIPOutboundTransport
+    private let onDiscardedPreviousAccountInvite: (@Sendable () -> Void)?
     private var flow: Flow?
 
     public init() {
         makeTransport = { TLSSIPTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        onDiscardedPreviousAccountInvite = nil
     }
 
-    init(makeTransport: @escaping @Sendable (Endpoint) -> any SIPOutboundTransport) {
+    /// Creates a pool that reports an INVITE discarded on a reused connection for a previous account.
+    /// The callback receives no SIP data and must return promptly.
+    public static func reportingDiscardedPreviousAccountInvites(
+        _ callback: @escaping @Sendable () -> Void
+    ) -> SIPTLSConnectionPool {
+        SIPTLSConnectionPool(onDiscardedPreviousAccountInvite: callback)
+    }
+
+    private init(onDiscardedPreviousAccountInvite: @escaping @Sendable () -> Void) {
+        makeTransport = { TLSSIPTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        self.onDiscardedPreviousAccountInvite = onDiscardedPreviousAccountInvite
+    }
+
+    init(onDiscardedPreviousAccountInvite: (@Sendable () -> Void)? = nil,
+         makeTransport: @escaping @Sendable (Endpoint) -> any SIPOutboundTransport) {
         self.makeTransport = makeTransport
+        self.onDiscardedPreviousAccountInvite = onDiscardedPreviousAccountInvite
     }
 
     public nonisolated func transport(for account: SIPAccount) -> any SIPTransport {
@@ -97,6 +114,7 @@ public actor SIPTLSConnectionPool {
            case .request("INVITE", let target) = message.startLine,
            target.user == previous ||
             (target.user != owner.user && message["To"].flatMap({ try? SIPClient.addressURI($0) })?.user == previous) {
+            onDiscardedPreviousAccountInvite?()
             return
         }
         if case .dropped = owner.messages.yield(message) {

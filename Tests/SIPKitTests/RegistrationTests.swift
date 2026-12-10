@@ -20,6 +20,13 @@ private actor FlowPeer: SIPOutboundTransport {
 private let installation = UUID(uuidString: "04d4f0d7-69b5-4593-a0b9-ca905a0cad60")!
 private let identifiers = ";reg-id=1;+sip.instance=\"<urn:uuid:\(installation.uuidString.lowercased())>\""
 
+private final class InviteDiscardCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() { lock.withLock { value += 1 } }
+    var count: Int { lock.withLock { value } }
+}
+
 private func flowAccount(_ user: String = "270") throws -> SIPAccount {
     var account = try SIPAccount(username: user, password: "local-test", domain: "example.test")
     account.registrationInstanceID = installation
@@ -333,6 +340,32 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(await next.localConnection?.localPort == (confirmRemoval ? 52000 : 52001))
         await next.disconnect()
         #expect(await expectedPeer.wire.closed)
+    }
+
+    @Test func aPreviousAccountInviteIsReportedWithoutReachingTheNewOwner() async throws {
+        let peer = FlowPeer(), discarded = InviteDiscardCounter()
+        let pool = SIPTLSConnectionPool(onDiscardedPreviousAccountInvite: { discarded.increment() }) { _ in peer }
+        let old = pool.transport(for: try flowAccount("270"))
+        let handoff = try #require(old as? any SIPHandoffTransport)
+        _ = try await old.connect()
+        await handoff.retainForAccountSwitch()
+        await old.close()
+
+        let next = pool.transport(for: try flowAccount("271"))
+        _ = try await next.connect()
+        var messages = next.messages.makeAsyncIterator()
+        func invite(_ uri: String, to: String) throws -> SIPMessage {
+            SIPMessage(.request(method: "INVITE", uri: try SIPURI(uri)), headers: [.init("To", "<\(to)>")])
+        }
+        let staleTarget = try invite("sip:270@example.test", to: "sip:270@example.test")
+        let staleTo = try invite("sip:service@example.test", to: "sip:270@example.test")
+        let current = try invite("sip:271@example.test", to: "sip:270@example.test")
+        await peer.wire.inject(staleTarget)
+        await peer.wire.inject(staleTo)
+        await peer.wire.inject(current)
+        #expect(try await messages.next() == current)
+        #expect(discarded.count == 2)
+        await next.close()
     }
 
     @Test func closingIdleConnectionPreservesAnOwnerAndDiscardsARetiredFlow() async throws {
