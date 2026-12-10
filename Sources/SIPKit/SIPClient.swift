@@ -24,6 +24,7 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     /// Overrides the stable installation UUID shared by this app's outbound SIP registrations.
     public var registrationInstanceID: UUID?
     public var userAgent = "SIPKit/0.1"
+    public var tlsKeepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong
     public var transactionTimeout: Duration = .seconds(32)
     public var inviteRingingTimeout: Duration = .seconds(180)
     public var codecs: [AudioCodec] = AudioCodec.preferred
@@ -165,6 +166,7 @@ public actor SIPClient {
         var receivedProvisional = false
         var offerPending = false
         var awaitingACK: UInt32?
+        var awaitingSDPAnswer = false
         var answerResponse: SIPMessage?
         var answerTimer: Task<Void, Never>?
         var endedAt: ContinuousClock.Instant?
@@ -177,7 +179,9 @@ public actor SIPClient {
 
     public init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
         self.account = account
-        self.transportFactory = transportFactory ?? { TLSSIPTransport(host: account.host, port: account.port) }
+        self.transportFactory = transportFactory ?? {
+            TLSSIPTransport(host: account.host, port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
+        }
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(256))
     }
     public var localConnection: SIPConnectionInfo? { connectionInfo }
@@ -193,8 +197,14 @@ public actor SIPClient {
     }
     public func audioAnswer(_ id: UUID, port: UInt16, address: String? = nil) throws -> SessionDescription {
         guard let connectionInfo else { throw SIPKitError.invalidState("No incoming connection") }
-        return try AudioSDP.answer(to: incomingOffer(id), address: address ?? connectionInfo.localAddress,
-                                   port: port, codecs: account.codecs)
+        guard let record = records[id], !record.call.outgoing, record.endedAt == nil else {
+            throw SIPKitError.invalidState("No incoming call")
+        }
+        let localAddress = address ?? connectionInfo.localAddress
+        if let remote = record.remoteSDP {
+            return try AudioSDP.answer(to: remote, address: localAddress, port: port, codecs: account.codecs)
+        }
+        return try AudioSDP.offer(address: localAddress, port: port, codecs: account.codecs)
     }
     public nonisolated static func dialogID(for id: UUID) -> String { id.uuidString + "@sipkit.invalid" }
     public var calls: [SIPCall] { records.values.map(\.call).filter { ![.ended, .failed].contains($0.phase) } }
@@ -445,9 +455,11 @@ public actor SIPClient {
         guard var record = records[id], !record.call.outgoing, [.incoming, .ringing].contains(record.call.phase) else {
             throw SIPKitError.invalidState("Call can no longer be answered")
         }
-        guard let remote = record.remoteSDP else { throw SIPKitError.invalidSDP("Missing remote offer") }
-        let accepted = try AudioSDP.validateAnswer(description, to: remote, codecs: account.codecs)
+        let remote = record.remoteSDP
+        let accepted = try remote.map { try AudioSDP.validateAnswer(description, to: $0, codecs: account.codecs) }
+        if remote == nil { _ = try AudioSDP.parameters(in: description, codecs: account.codecs) }
         record.localSDP = description; record.call.phase = .connecting; record.awaitingACK = record.invite.cseq?.number
+        record.awaitingSDPAnswer = remote == nil
         record.call.lastStatus = 200
         record.established = true
         records[id] = record
@@ -462,7 +474,7 @@ public actor SIPClient {
         guard let current = records[id], current.endedAt == nil, current.call.phase != .ending,
               current.remoteCSeq == record.remoteCSeq else { return }
         records[id]?.answerResponse = response
-        publishMedia(remote, accepted: accepted, answeringLocally: true, id: id)
+        if let remote, let accepted { publishMedia(remote, accepted: accepted, answeringLocally: true, id: id) }
         if current.awaitingACK != nil { scheduleAnswerRetransmission(id) }
     }
     public func reject(_ id: UUID, status: Int = 486) async throws {
@@ -1051,12 +1063,7 @@ public actor SIPClient {
                 if let matched { try await receiveReinvite(message, id: matched) }
                 else { try await receiveInvite(message) }
             case "ACK":
-                if let id = matched, records[id]?.endedAt == nil, records[id]?.awaitingACK == sequence.number {
-                    records[id]?.answerTimer?.cancel(); records[id]?.answerTimer = nil; records[id]?.awaitingACK = nil
-                    records[id]?.offerPending = false
-                    if records[id]?.call.phase != .ending { records[id]?.call.phase = .active }
-                    if let call = records[id]?.call { emit(.callChanged(call)) }
-                }
+                if let id = matched { receiveAnswerACK(message, id: id, sequence: sequence.number) }
             case "CANCEL":
                 let original = records.first { _, value in
                     value.call.dialogID == sipID && value.invite.cseq?.number == sequence.number
@@ -1087,11 +1094,11 @@ public actor SIPClient {
         guard Self.parameter("tag", in: message["To"]!) == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
         guard calls.count < 2 else { try await respond(to: message, code: 486, reason: "Busy Here"); return }
         guard !records.values.contains(where: { $0.call.dialogID == message["Call-ID"] && $0.endedAt == nil }) else { try await respond(to: message, code: 482, reason: "Loop Detected"); return }
-        guard Self.hasSDPContentType(message),
-              let from = message["From"], Self.parameter("tag", in: from) != nil, let contact = message["Contact"] else {
-            throw SIPKitError.invalidMessage("An initial SDP offer, From tag and Contact are required")
+        guard let from = message["From"], Self.parameter("tag", in: from) != nil, let contact = message["Contact"] else {
+            throw SIPKitError.invalidMessage("A From tag and Contact are required")
         }
-        let offer = try SessionDescription(data: message.body); _ = try AudioSDP.parameters(in: offer, codecs: account.codecs)
+        let offer = try message.body.isEmpty ? nil : Self.sdp(in: message)
+        if let offer { _ = try AudioSDP.parameters(in: offer, codecs: account.codecs) }
         let id = UUID(), local = message["To"]! + ";tag=" + UUID().uuidString
         var call = SIPCall(id: id, dialogID: message["Call-ID"]!, remoteURI: try Self.addressURI(from), outgoing: false, phase: .incoming)
         if let start = from.firstIndex(of: "<") {
@@ -1105,6 +1112,30 @@ public actor SIPClient {
         do { try await respond(to: message, code: 100, reason: "Trying") }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
         if let current = records[id], current.endedAt == nil { emit(.callChanged(current.call)) }
+    }
+    private func receiveAnswerACK(_ message: SIPMessage, id: UUID, sequence: UInt32) {
+        guard var record = records[id], record.endedAt == nil, record.awaitingACK == sequence else { return }
+        record.answerTimer?.cancel(); record.answerTimer = nil; record.awaitingACK = nil
+        record.offerPending = false
+        if record.awaitingSDPAnswer {
+            do {
+                guard let local = record.localSDP else { throw SIPKitError.invalidSDP("Missing local offer") }
+                let remote = try Self.sdp(in: message)
+                let media = try AudioSDP.validateAnswer(remote, to: local, codecs: account.codecs)
+                record.remoteSDP = remote; record.awaitingSDPAnswer = false
+                records[id] = record
+                publishMedia(remote, accepted: media, id: id)
+                // Media publication updates the dialog's codec and hold status.
+                record = records[id]!
+            } catch {
+                finish(id, reason: .failure("Invalid SDP answer in ACK"))
+                Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) }
+                return
+            }
+        }
+        if record.call.phase != .ending { record.call.phase = .active }
+        records[id] = record
+        emit(.callChanged(record.call))
     }
     private func receiveReinvite(_ message: SIPMessage, id: UUID) async throws {
         guard var record = records[id], record.endedAt == nil, record.call.phase == .active else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }

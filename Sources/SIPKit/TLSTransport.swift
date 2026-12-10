@@ -18,12 +18,20 @@ public protocol SIPTransport: Sendable {
     func close() async
 }
 
+public enum SIPTLSKeepAlivePolicy: Sendable {
+    /// RFC 5626 Outbound flows close if the peer does not acknowledge a keep-alive.
+    case requirePong
+    /// Continue sending keep-alives for registrars that do not send a pong.
+    case sendOnly
+}
+
 /// System-trusted TLS only. No certificate-verification bypass is exposed.
 public actor TLSSIPTransport: SIPOutboundTransport {
     public nonisolated let messages: AsyncThrowingStream<SIPMessage, Error>
     private let continuation: AsyncThrowingStream<SIPMessage, Error>.Continuation
     private let host: String
     private let port: UInt16
+    private let keepAlivePolicy: SIPTLSKeepAlivePolicy
     private let queue = DispatchQueue(label: "SIPKit.TLS")
     private var connection: NWConnection?
     private var opening: CheckedContinuation<SIPConnectionInfo, Error>?
@@ -39,8 +47,8 @@ public actor TLSSIPTransport: SIPOutboundTransport {
     private var keepAliveGeneration = UUID()
     private var lastWrite = ContinuousClock.now
 
-    public init(host: String, port: UInt16 = 5061) {
-        self.host = host; self.port = port
+    public init(host: String, port: UInt16 = 5061, keepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong) {
+        self.host = host; self.port = port; self.keepAlivePolicy = keepAlivePolicy
         (messages, continuation) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(256))
     }
     public func connect() async throws -> SIPConnectionInfo {
@@ -107,7 +115,7 @@ public actor TLSSIPTransport: SIPOutboundTransport {
             scheduleKeepAlive()
             return
         }
-        if outbound, pendingPing == nil {
+        if outbound, keepAlivePolicy == .requirePong, pendingPing == nil {
             let ping = UUID()
             pendingPing = ping
             pongDeadline = Task { [weak self] in
