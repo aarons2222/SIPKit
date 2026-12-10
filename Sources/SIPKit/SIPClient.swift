@@ -33,6 +33,8 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     /// Overrides the stable installation UUID shared by this app's outbound SIP registrations.
     public var registrationInstanceID: UUID?
     public var userAgent = "SIPKit/0.1"
+    /// Receives the absolute new voicemail count from a message summary on this account's SIP connection.
+    public var onMessageWaiting: (@Sendable (Int) -> Void)?
     public var tlsKeepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong
     public var transactionTimeout: Duration = .seconds(32)
     public var inviteRingingTimeout: Duration = .seconds(180)
@@ -939,6 +941,11 @@ public actor SIPClient {
         }
     }
 
+    private var allowedMethods: String {
+        let methods = "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE"
+        return account.onMessageWaiting == nil ? methods : methods + ", NOTIFY"
+    }
+
     private func makeRequest(_ method: String, uri: SIPURI, callID: String, cseq: UInt32, from: String, to: String,
                              routes: [SIPURI] = []) throws -> SIPMessage {
         guard let info = connectionInfo else { throw SIPKitError.invalidState("No TLS connection") }
@@ -952,7 +959,7 @@ public actor SIPClient {
             .init("Via", "SIP/2.0/TLS \(via.sentBy);branch=z9hG4bK\(UUID().uuidString);rport;alias"),
             .init("Max-Forwards", "70"), .init("From", from), .init("To", to), .init("Call-ID", callID),
             .init("CSeq", "\(cseq) \(method)"), .init("Contact", try contact()), .init("User-Agent", account.userAgent),
-            .init("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE")
+            .init("Allow", allowedMethods)
         ])
         if SessionTimer.methods.contains(method) { request["Supported"] = "timer" }
         request.headers += routeSet.map { .init("Route", "<\($0)>") }
@@ -1194,6 +1201,7 @@ public actor SIPClient {
             }
             switch method {
             case "OPTIONS": try await respond(to: message, code: 200, reason: "OK")
+            case "NOTIFY": try await receiveMessageWaiting(message)
             case "INVITE":
                 if let matched { try await receiveSessionRefresh(message, id: matched, isInvite: true) }
                 else { try await receiveInvite(message) }
@@ -1230,6 +1238,69 @@ public actor SIPClient {
             if method != "ACK" { _ = try? await respond(to: message, code: 488, reason: "Not Acceptable Here") }
         }
     }
+
+    private func receiveMessageWaiting(_ message: SIPMessage) async throws {
+        guard let handler = account.onMessageWaiting else {
+            try await respond(to: message, code: 405, reason: "Method Not Allowed")
+            return
+        }
+        guard message.values(for: "Event").count == 1,
+              Self.headerValue("Event", in: message) == "message-summary" else {
+            try await respond(to: message, code: 489, reason: "Bad Event",
+                              headers: [.init("Allow-Events", "message-summary")])
+            return
+        }
+        // A late notification on a shared transport must not update the next account.
+        guard !retired, case .request(_, let target) = message.startLine,
+              target.user == account.identity.user,
+              let to = message["To"], Self.parameter("tag", in: to) == nil,
+              (try? Self.addressURI(to))?.user == account.identity.user,
+              message.values(for: "Subscription-State").count == 1,
+              Self.headerValue("Subscription-State", in: message) == "terminated" else {
+            try await respond(to: message, code: 481, reason: "Subscription Does Not Exist")
+            return
+        }
+        guard message.values(for: "Content-Type").count == 1,
+              Self.headerValue("Content-Type", in: message) == "application/simple-message-summary" else {
+            try await respond(to: message, code: 415, reason: "Unsupported Media Type",
+                              headers: [.init("Accept", "application/simple-message-summary")])
+            return
+        }
+        guard let count = Self.newVoiceMessageCount(in: message.body) else {
+            try await respond(to: message, code: 400, reason: "Invalid Message Summary")
+            return
+        }
+        // respond caches the final response, so retransmissions do not invoke the handler again.
+        try await respond(to: message, code: 200, reason: "OK")
+        if !retired { handler(count) }
+    }
+
+    private static func headerValue(_ name: String, in message: SIPMessage) -> String? {
+        message[name]?.split(separator: ";", omittingEmptySubsequences: false).first?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private static func newVoiceMessageCount(in body: Data) -> Int? {
+        guard body.count <= 4_096, let text = String(data: body, encoding: .utf8),
+              !text.contains("\0") else { return nil }
+        let fields = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .prefix(while: { !$0.isEmpty })
+            .map { $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false) }
+        guard let status = fields.first, status.count == 2,
+              status[0].trimmingCharacters(in: .whitespaces).lowercased() == "messages-waiting",
+              ["yes", "no"].contains(status[1].trimmingCharacters(in: .whitespaces).lowercased()) else { return nil }
+        let voice = fields.dropFirst().filter {
+            $0[0].trimmingCharacters(in: .whitespaces).lowercased() == "voice-message"
+        }
+        guard voice.count == 1, voice[0].count == 2,
+              let match = voice[0][1].wholeMatch(of: #/[ \t]*([0-9]+)[ \t]*/[ \t]*([0-9]+)[ \t]*(?:\([ \t]*([0-9]+)[ \t]*/[ \t]*([0-9]+)[ \t]*\)[ \t]*)?/#),
+              let newCount = UInt32(match.1), UInt32(match.2) != nil else { return nil }
+        if let newUrgent = match.3, let oldUrgent = match.4 {
+            guard UInt32(newUrgent) != nil, UInt32(oldUrgent) != nil else { return nil }
+        }
+        return Int(exactly: newCount)
+    }
+
     private func receiveInvite(_ message: SIPMessage) async throws {
         guard !retired else { try await respond(to: message, code: 480, reason: "Temporarily Unavailable"); return }
         guard Self.parameter("tag", in: message["To"]!) == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
@@ -1339,7 +1410,7 @@ public actor SIPClient {
             response["To"] = address + ";tag=" + UUID().uuidString
         }
         if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
-        response["User-Agent"] = account.userAgent; response["Allow"] = "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE"
+        response["User-Agent"] = account.userAgent; response["Allow"] = allowedMethods
         if (200...299).contains(code), let method = request.method, SessionTimer.methods.contains(method) {
             response["Contact"] = try contact()
             response["Supported"] = "timer"
