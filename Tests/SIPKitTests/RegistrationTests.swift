@@ -225,6 +225,60 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await new.disconnect(); await other.disconnect(); await next.disconnect()
     }
 
+    @Test(arguments: [true, false])
+    func registrarCanReplaceAnExpiredContact(_ usesGlobalExpiry: Bool) async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let request = try await peer.wire.next(0)
+        let contact = try #require(request["Contact"])
+        var headers: [SIPHeader] = [.init("Require", "outbound"), .init("Contact", contact + ";expires=0")]
+        if usesGlobalExpiry {
+            headers.append(.init("Expires", "120"))
+        } else {
+            let replacement = contact.replacingOccurrences(of: "10.0.0.8:52000", with: "198.51.100.30:51678")
+            headers.append(.init("Contact", replacement + ";expires=120"))
+        }
+        await peer.wire.inject(reply(request, extra: headers))
+        try await registration.value
+        guard case .registered(let expiry) = await client.registrationState else {
+            Issue.record("The replacement Contact did not register")
+            return
+        }
+        #expect((115...120).contains(expiry.timeIntervalSinceNow))
+        await client.disconnect()
+    }
+
+    @Test(arguments: [200, 480])
+    func aTemporarilyUnavailableBindingRetries(_ status: Int) async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let original = try await peer.wire.next(0)
+        let contact = try #require(original["Contact"])
+        let headers: [SIPHeader] = status == 200
+            ? [.init("Require", "outbound"), .init("Contact", contact + ";expires=0")]
+            : [.init("Retry-After", "0")]
+        await peer.wire.inject(reply(original, status: status, extra: headers))
+        do {
+            try await registration.value
+            Issue.record("The registrar did not confirm a usable binding")
+        } catch {
+            guard case .failed = await client.registrationState else {
+                Issue.record("Registration did not report the failure")
+                return
+            }
+        }
+
+        let retry = try await peer.wire.next(1)
+        #expect(retry["Contact"] == contact && retry["Call-ID"] == original["Call-ID"])
+        await peer.wire.inject(reply(retry, extra: [.init("Require", "outbound"), .init("Contact", contact + ";expires=120")]))
+        try await client.register(forceRefresh: false)
+        guard case .registered = await client.registrationState else {
+            Issue.record("The retry did not restore the binding")
+            return
+        }
+        await client.disconnect()
+    }
+
     @Test func aRegistrationInstanceSurvivesConcurrentFirstUseAndRelaunch() async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }

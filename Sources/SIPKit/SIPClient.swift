@@ -9,8 +9,8 @@ private extension SIPKitError {
     }
 }
 
-private struct UnconfirmedOutboundBinding: Error, CustomStringConvertible {
-    let description = "The registrar did not confirm this SIP Outbound binding"
+private struct UnconfirmedRegistration: Error, CustomStringConvertible {
+    let description: String
 }
 
 public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -339,13 +339,13 @@ public actor SIPClient {
         try? await register(forceRefresh: true)
     }
     private static func isTransientRegistrationFailure(_ error: Error) -> Bool {
-        if error is UnconfirmedOutboundBinding { return true }
+        if error is UnconfirmedRegistration { return true }
         guard let error = error as? SIPKitError else { return false }
         switch error {
         case .timedOut, .transport:
             return true
         case .sipResponse(let code, _):
-            return code == 408 || code == 429 || (500...599).contains(code)
+            return code == 408 || code == 429 || code == 480 || (500...599).contains(code)
         default:
             return false
         }
@@ -636,7 +636,7 @@ public actor SIPClient {
     private func registrationExpiry(_ response: SIPMessage, for contact: RegistrationContact, requested: Int) throws -> Int {
         let contacts = response.values(for: "Contact").flatMap(Self.headerList)
         let binding = try Self.addressURI(contact.address)
-        let own = contacts.first { value in
+        let own = contacts.filter { value in
             if let flow = contact.flow, let identifier = Self.parameter("+sip.instance", in: value),
                let regID = Self.parameter("reg-id", in: value) {
                 return identifier.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && Int(regID) == flow.number
@@ -646,20 +646,26 @@ public actor SIPClient {
                 uri.isSecure == binding.isSecure &&
                 Self.parameter("transport", in: uri.rawValue)?.lowercased() == Self.parameter("transport", in: binding.rawValue)?.lowercased()
         }
-        if contact.flow != nil, own == nil, !contacts.isEmpty, contacts.allSatisfy({
+        if contact.flow != nil, own.isEmpty, !contacts.isEmpty, contacts.allSatisfy({
             Self.parameter("+sip.instance", in: $0) != nil && Self.parameter("reg-id", in: $0) != nil
         }) {
-            throw UnconfirmedOutboundBinding()
+            throw UnconfirmedRegistration(description: "The registrar did not confirm this SIP Outbound binding")
         }
         // Some registrars rewrite the Contact. A single returned address can supply its expiry.
-        let single = contacts.count == 1 ? contacts.first : nil
-        let matched = own ?? single.flatMap { Self.parameter("+sip.instance", in: $0) == nil ? $0 : nil }
-        let text = matched.flatMap { Self.parameter("expires", in: $0) } ?? response["Expires"]
-        guard let text else { return requested }
-        guard let seconds = Int(text), (1...86_400).contains(seconds) else {
-            throw SIPKitError.invalidMessage("Invalid registration expiry")
+        let matched = own.isEmpty && contacts.count == 1 && Self.parameter("+sip.instance", in: contacts[0]) == nil
+            ? contacts : own
+        let contactExpiries = matched.compactMap { Self.parameter("expires", in: $0) }
+        if let seconds = contactExpiries.compactMap(UInt32.init).filter({ $0 > 0 }).min() {
+            return min(Int(seconds), 86_400)
         }
-        return seconds
+        // Some registrars return an expired Contact alongside a positive global expiry.
+        // A zero with no positive confirmation should be retried, not treated as registered.
+        if let header = response["Expires"] {
+            if let seconds = UInt32(header), seconds > 0 { return min(Int(seconds), 86_400) }
+        } else if contactExpiries.isEmpty {
+            return requested
+        }
+        throw UnconfirmedRegistration(description: "The registrar returned no positive registration expiry")
     }
 
     private func performRegistration(expires: Int) async throws -> Int {
@@ -688,7 +694,7 @@ public actor SIPClient {
             guard registrationOperationID == operation, !Task.isCancelled else { throw CancellationError() }
             let status = response.status ?? 0
             lastRegistrationStatus = status
-            if status == 503 || status == 429, let value = response["Retry-After"] {
+            if [429, 480, 503].contains(status), let value = response["Retry-After"] {
                 retryAfter = UInt32(value.prefix(while: \.isNumber))
             } else { retryAfter = nil }
             if !(200...299).contains(status) {
