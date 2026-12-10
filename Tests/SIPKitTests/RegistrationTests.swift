@@ -148,6 +148,40 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await client.disconnect()
     }
 
+    @Test func aResponseListingOnlyAnotherOutboundBindingRetriesRegistration() async throws {
+        let peer = FlowPeer(), client = SIPClient(account: try flowAccount(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let first = try await peer.wire.next(0)
+        let contact = try #require(first["Contact"])
+        let foreign = contact.replacingOccurrences(of: ";reg-id=1;", with: ";reg-id=2;")
+        #expect(foreign != contact)
+        var mismatched = reply(first, extra: [.init("Require", "outbound"), .init("Expires", "300")])
+        mismatched["Contact"] = foreign + ";expires=150"
+        await peer.wire.inject(mismatched)
+        do {
+            try await registration.value
+            Issue.record("A different flow's contact confirmed registration")
+        } catch {
+            guard case .failed = await client.registrationState else {
+                Issue.record("The missing binding did not fail registration")
+                return
+            }
+        }
+
+        let retry = try await peer.wire.next(1)
+        #expect(retry["Contact"] == contact)
+        var confirmed = reply(retry, extra: [.init("Require", "outbound")])
+        confirmed["Contact"] = contact + ";expires=150"
+        await peer.wire.inject(confirmed)
+        try await client.register(forceRefresh: false)
+        guard case .registered(let expiry) = await client.registrationState else {
+            Issue.record("The retry did not register the account")
+            return
+        }
+        #expect(expiry.timeIntervalSinceNow > 145)
+        await client.disconnect()
+    }
+
     @Test func overlappingClientsCanRetireAndRenewIndependently() async throws {
         let oldPeer = FlowPeer(), newPeer = FlowPeer(port: 52001), otherPeer = FlowPeer(port: 52002)
         let old = try SIPClient(account: flowAccount(), transportFactory: { oldPeer })

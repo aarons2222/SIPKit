@@ -9,6 +9,10 @@ private extension SIPKitError {
     }
 }
 
+private struct UnconfirmedOutboundBinding: Error, CustomStringConvertible {
+    let description = "The registrar did not confirm this SIP Outbound binding"
+}
+
 public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let identity: SIPURI
     public let registrar: SIPURI
@@ -335,6 +339,7 @@ public actor SIPClient {
         try? await register(forceRefresh: true)
     }
     private static func isTransientRegistrationFailure(_ error: Error) -> Bool {
+        if error is UnconfirmedOutboundBinding { return true }
         guard let error = error as? SIPKitError else { return false }
         switch error {
         case .timedOut, .transport:
@@ -634,12 +639,17 @@ public actor SIPClient {
         let own = contacts.first { value in
             if let flow = contact.flow, let identifier = Self.parameter("+sip.instance", in: value),
                let regID = Self.parameter("reg-id", in: value) {
-                return identifier.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && regID == String(flow.number)
+                return identifier.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && Int(regID) == flow.number
             }
             guard let uri = try? Self.addressURI(value) else { return false }
             return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
                 uri.isSecure == binding.isSecure &&
                 Self.parameter("transport", in: uri.rawValue)?.lowercased() == Self.parameter("transport", in: binding.rawValue)?.lowercased()
+        }
+        if contact.flow != nil, own == nil, !contacts.isEmpty, contacts.allSatisfy({
+            Self.parameter("+sip.instance", in: $0) != nil && Self.parameter("reg-id", in: $0) != nil
+        }) {
+            throw UnconfirmedOutboundBinding()
         }
         // Some registrars rewrite the Contact. A single returned address can supply its expiry.
         let single = contacts.count == 1 ? contacts.first : nil
