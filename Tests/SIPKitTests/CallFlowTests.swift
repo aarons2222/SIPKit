@@ -63,7 +63,14 @@ func reply(_ request: SIPMessage, status: Int = 200, body: Data = Data(), extra:
         ["via", "from", "to", "call-id", "cseq"].contains(SIPHeader.canonical($0.name))
     }, body: body)
     if status > 100, SIPClient.parameter("tag", in: message["To"] ?? "") == nil { message["To"] = (message["To"] ?? "") + ";tag=peer-tag" }
-    message["Contact"] = "<sip:200@192.0.2.20:5061;transport=tls>"
+    if request.method == "REGISTER" {
+        if (200...299).contains(status), request["Expires"] != "0",
+           !extra.contains(where: { SIPHeader.canonical($0.name) == "contact" }) {
+            message["Contact"] = request["Contact"]
+        }
+    } else {
+        message["Contact"] = "<sip:200@192.0.2.20:5061;transport=tls>"
+    }
     if !body.isEmpty { message["Content-Type"] = "application/sdp" }
     message.headers += extra; return message
 }
@@ -544,6 +551,36 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(await peer.closed)
         #expect(await peer.count == 2)
         await #expect(throws: SIPKitError.self) { try await client.register() }
+    }
+
+    @Test func reconnectPreservesAnIncomingInviteOnTheExistingConnection() async throws {
+        let first = TestTransport(), replacement = TestTransport()
+        let connections = TestTransportSequence([first, replacement])
+        let client = try SIPClient(account: account(), transportFactory: { connections.next() })
+        var events = client.events.makeAsyncIterator()
+        let registration = Task { try await client.register() }
+        await first.inject(reply(try await first.next(0)))
+        try await registration.value
+
+        let invite = try incoming()
+        await first.inject(invite)
+        let original = try await nextCall(.incoming, events: &events)
+        #expect(try await first.next(1).status == 100)
+        let connection = await client.localConnection
+
+        try await client.reconnect(preservingIncomingCalls: true)
+        #expect(await client.localConnection == connection)
+        #expect(await client.calls == [original])
+        #expect(!(await first.closed))
+        #expect(await replacement.count == 0)
+
+        let answer = try await client.audioAnswer(original.id, port: 41000)
+        try await client.answer(original.id, description: answer)
+        let accepted = try await first.next(2)
+        #expect(accepted.status == 200)
+        await first.inject(try inDialog("ACK", invite: invite, to: #require(accepted["To"]), sequence: 42))
+        #expect(try await nextCall(.active, events: &events).id == original.id)
+        await client.disconnect()
     }
 
     @Test func retiringAnUnregisteredAccountPreventsLateRegistration() async throws {

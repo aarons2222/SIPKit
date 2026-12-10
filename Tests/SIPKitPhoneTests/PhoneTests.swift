@@ -17,7 +17,13 @@ private actor PhoneTransport: SIPTransport {
             ["via", "from", "to", "call-id", "cseq"].contains($0.name.lowercased())
         }, body: body)
         if request.method == "INVITE", let to = request["To"], !to.contains(";tag=") { response["To"] = to + ";tag=peer" }
-        response["Contact"] = "<sip:test@127.0.0.1:5061;transport=tls>"
+        if request.method == "REGISTER" {
+            if (200...299).contains(status), request["Expires"] != "0" {
+                response["Contact"] = request["Contact"]
+            }
+        } else {
+            response["Contact"] = "<sip:test@127.0.0.1:5061;transport=tls>"
+        }
         response["Expires"] = "300"
         if !body.isEmpty { response["Content-Type"] = "application/sdp" }
         incoming.yield(response)

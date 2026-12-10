@@ -294,7 +294,8 @@ public actor SIPClient {
             guard intent == registrationIntent else { throw CancellationError() }
             if same { return }
         }
-        if enabled, !forceRefresh, case .registered(let expiry) = registrationState, expiry.timeIntervalSinceNow > 10 { return }
+        if enabled, !forceRefresh, connectionInfo != nil,
+           case .registered(let expiry) = registrationState, expiry.timeIntervalSinceNow > 10 { return }
         let token = UUID(); registrationOperationID = token
         registrationOperationEnabled = enabled
         let operation = Task {
@@ -407,8 +408,9 @@ public actor SIPClient {
         try await retire(confirmRemoval: true)
     }
 
-    /// Attempts one removal on the existing flow, then closes the idle client.
-    /// Use for a temporary account handoff. Explicit sign-out should use `retire()`.
+    /// Ends the idle account with a bounded registration removal. A pooled TLS connection
+    /// can be handed to the next account only after the registrar confirms removal.
+    /// Explicit sign-out should use `retire()`.
     public func retireForAccountSwitch() async throws {
         try await retire(confirmRemoval: false)
     }
@@ -423,11 +425,8 @@ public actor SIPClient {
         let operation = Task {
             let result: Result<Void, Error>
             do {
-                if confirmRemoval {
-                    try await self.unregister()
-                } else {
-                    try await self.sendHandoffRemoval()
-                }
+                if confirmRemoval { try await self.unregister() }
+                else { try await self.removeRegistrationForHandoff() }
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -440,6 +439,23 @@ public actor SIPClient {
         }
         retirementOperation = operation
         try await operation.value
+    }
+
+    private func removeRegistrationForHandoff() async throws {
+        // A suspended or unreachable connection must not hold the next account's setup.
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.disconnect()
+        }
+        defer { deadline.cancel() }
+        if transport is any SIPHandoffTransport {
+            try await unregister()
+            deadline.cancel()
+            if let handoff = transport as? any SIPHandoffTransport { await handoff.retainForAccountSwitch() }
+        } else {
+            try await sendHandoffRemoval()
+        }
     }
 
     private func sendHandoffRemoval() async throws {
@@ -645,17 +661,24 @@ public actor SIPClient {
     }
     /// Reopen TLS and registration while retaining confirmed dialogs. The application then
     /// relocates each RTP endpoint and calls renegotiate(); it owns route-change policy.
-    public func reconnect() async throws {
+    public func reconnect(preservingIncomingCalls: Bool = false) async throws {
         try requireUsableClient()
         if let operation = reconnectOperation { try await operation.value; return }
         if !calls.isEmpty { setRegistrationIntent(true) }
         let token = UUID(), intent = registrationIntent; reconnectOperationID = token
-        let operation = Task { try Task.checkCancellation(); try await self.performReconnect(intent: intent) }
+        let operation = Task {
+            try Task.checkCancellation()
+            try await self.performReconnect(intent: intent, preservingIncomingCalls: preservingIncomingCalls)
+        }
         reconnectOperation = operation; defer { if reconnectOperationID == token { reconnectOperation = nil } }
         try await operation.value
     }
-    private func performReconnect(intent: UUID) async throws {
+    private func performReconnect(intent: UUID, preservingIncomingCalls: Bool) async throws {
         guard registrationIntent == intent else { throw CancellationError() }
+        // The INVITE can reach this actor after the app checks its mirrored call inventory.
+        if preservingIncomingCalls, connectionInfo != nil, calls.contains(where: {
+            !$0.outgoing && [.incoming, .ringing, .connecting].contains($0.phase)
+        }) { return }
         connectionOperationID = UUID(); connectionOperation?.cancel(); connectionOperation = nil
         cancelRegistrationSchedule()
         let registration = registrationOperation
@@ -701,36 +724,39 @@ public actor SIPClient {
         return true
     }
 
-    private func registrationExpiry(_ response: SIPMessage, for contact: RegistrationContact, requested: Int) throws -> Int {
+    private func registrationExpiry(_ response: SIPMessage, for contact: RegistrationContact,
+                                    requested: Int, outbound: Bool) throws -> Int {
         let contacts = response.values(for: "Contact").flatMap(Self.headerList)
         let binding = try Self.addressURI(contact.address)
+        let observed = connectionInfo.flatMap { info in
+            (viaEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)).observed(in: response)
+        }
         let own = contacts.filter { value in
-            if let flow = contact.flow, let identifier = Self.parameter("+sip.instance", in: value),
-               let regID = Self.parameter("reg-id", in: value) {
-                return identifier.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && Int(regID) == flow.number
+            let instance = Self.parameter("+sip.instance", in: value)
+            let regID = Self.parameter("reg-id", in: value)
+            if outbound || instance != nil || regID != nil {
+                guard let flow = contact.flow, let instance, let regID else { return false }
+                return instance.lowercased() == "<urn:uuid:\(flow.instance.uuidString.lowercased())>" && Int(regID) == flow.number
             }
-            guard let uri = try? Self.addressURI(value) else { return false }
-            return uri.user == binding.user && uri.host == binding.host && uri.port == binding.port &&
-                uri.isSecure == binding.isSecure &&
-                Self.parameter("transport", in: uri.rawValue)?.lowercased() == Self.parameter("transport", in: binding.rawValue)?.lowercased()
+            guard let uri = try? Self.addressURI(value), uri.user == binding.user, uri.isSecure == binding.isSecure,
+                  Self.parameter("transport", in: uri.rawValue)?.lowercased() ==
+                  Self.parameter("transport", in: binding.rawValue)?.lowercased() else { return false }
+            return (uri.host == binding.host && uri.port == binding.port)
+                || (uri.host == observed?.address && uri.port == observed?.port)
         }
-        if contact.flow != nil, own.isEmpty, !contacts.isEmpty, contacts.allSatisfy({
-            Self.parameter("+sip.instance", in: $0) != nil && Self.parameter("reg-id", in: $0) != nil
-        }) {
-            throw UnconfirmedRegistration(description: "The registrar did not confirm this SIP Outbound binding")
+        guard !own.isEmpty else {
+            throw UnconfirmedRegistration(description: "The registrar did not confirm this SIP registration binding")
         }
-        // Some registrars rewrite the Contact. A single returned address can supply its expiry.
-        let matched = own.isEmpty && contacts.count == 1 && Self.parameter("+sip.instance", in: contacts[0]) == nil
-            ? contacts : own
-        let contactExpiries = matched.compactMap { Self.parameter("expires", in: $0) }
+        let contactExpiries = own.compactMap { Self.parameter("expires", in: $0) }
         if let seconds = contactExpiries.compactMap(UInt32.init).filter({ $0 > 0 }).min() {
             return min(Int(seconds), 86_400)
         }
-        // Some registrars return an expired Contact alongside a positive global expiry.
-        // A zero with no positive confirmation should be retried, not treated as registered.
+        guard contactExpiries.isEmpty else {
+            throw UnconfirmedRegistration(description: "The registrar returned no positive registration expiry")
+        }
         if let header = response["Expires"] {
             if let seconds = UInt32(header), seconds > 0 { return min(Int(seconds), 86_400) }
-        } else if contactExpiries.isEmpty {
+        } else {
             return requested
         }
         throw UnconfirmedRegistration(description: "The registrar returned no positive registration expiry")
@@ -792,7 +818,12 @@ public actor SIPClient {
             }
 
             let outbound = current.flow != nil && response.values(for: "Require").flatMap(Self.headerList).contains { $0.lowercased() == "outbound" }
-            let negotiated = desired == 0 ? 0 : try registrationExpiry(response, for: current, requested: desired)
+            if desired == 0, update.removes.contains(where: {
+                ((try? registrationExpiry(response, for: $0, requested: 0, outbound: outbound)) ?? 0) > 0
+            }) {
+                throw UnconfirmedRegistration(description: "The registrar still reports the removed SIP binding")
+            }
+            let negotiated = desired == 0 ? 0 : try registrationExpiry(response, for: current, requested: desired, outbound: outbound)
             let more = registrationContacts.accepted(update, expires: negotiated, outbound: outbound)
             outboundNegotiated = desired > 0 && outbound
             let corrected = learnMapping(from: response, rewriteContact: desired > 0 && !outbound && !correctedSuccessfulResponse)

@@ -182,6 +182,93 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await client.disconnect()
     }
 
+    @Test(arguments: [nil as String?, "<sip:270@198.51.100.31:50100;transport=tls>;expires=120"])
+    func aMissingOrForeignContactCannotConfirmRegistration(_ returnedContact: String?) async throws {
+        let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
+        let registration = Task { try await client.register() }
+        let request = try await peer.wire.next(0)
+        var response = reply(request, extra: [.init("Expires", "300")])
+        response["Contact"] = returnedContact
+        await peer.wire.inject(response)
+
+        do {
+            try await registration.value
+            Issue.record("Registration succeeded without its own Contact")
+        } catch {
+            guard case .failed = await client.registrationState else {
+                Issue.record("An unconfirmed binding did not fail registration")
+                return
+            }
+        }
+
+        let retry = try await peer.wire.next(1)
+        #expect(retry["Contact"] == request["Contact"])
+        await peer.wire.inject(reply(retry, extra: [.init("Require", "outbound")]))
+        try await client.register(forceRefresh: false)
+        guard case .registered = await client.registrationState else {
+            Issue.record("The registrar's own Contact did not confirm registration on retry")
+            return
+        }
+        await client.disconnect()
+    }
+
+    enum HandoffResponse: Sendable { case confirmed, missing, retainsBinding }
+
+    @Test(arguments: [HandoffResponse.confirmed, .missing, .retainsBinding])
+    func aPooledAccountHandoffReusesOnlyAConfirmedConnection(_ response: HandoffResponse) async throws {
+        let confirmRemoval = response == .confirmed
+        let first = FlowPeer(), replacement = FlowPeer(port: 52001)
+        let transports = FlowSequence([first, replacement])
+        let pool = SIPTLSConnectionPool { _ in transports.next() }
+        var settings = try flowAccount()
+        settings.transactionTimeout = .seconds(1)
+        let oldAccount = settings
+        let old = SIPClient(account: oldAccount, transportFactory: { pool.transport(for: oldAccount) })
+        let nextAccount = try flowAccount("271")
+        let next = SIPClient(account: nextAccount, transportFactory: { pool.transport(for: nextAccount) })
+
+        let registering = Task { try await old.register() }
+        let binding = try await first.wire.next(0)
+        await first.wire.inject(reply(binding, extra: [.init("Require", "outbound")]))
+        try await registering.value
+
+        let retirement = Task { try await old.retireForAccountSwitch() }
+        let remove = try await first.wire.next(1)
+        #expect(remove["Expires"] == "0" && remove["Contact"] == binding["Contact"])
+        switch response {
+        case .confirmed:
+            #expect(!(await first.wire.closed))
+            await first.wire.inject(reply(remove, status: 401, extra: [
+                .init("WWW-Authenticate", "Digest realm=\"test\",nonce=\"handoff\",qop=\"auth\"")
+            ]))
+            let authenticated = try await first.wire.next(2)
+            #expect(authenticated["Authorization"] != nil && authenticated["Expires"] == "0")
+            #expect(authenticated["Contact"] == binding["Contact"])
+            await first.wire.inject(reply(authenticated))
+            try await retirement.value
+            #expect(!(await first.wire.closed))
+        case .missing:
+            await #expect(throws: SIPKitError.timedOut) { try await retirement.value }
+            #expect(await first.wire.closed)
+        case .retainsBinding:
+            let contact = try #require(binding["Contact"])
+            await first.wire.inject(reply(remove, extra: [.init("Contact", contact + ";expires=180")]))
+            await #expect(throws: (any Error).self) { try await retirement.value }
+            #expect(await first.wire.closed)
+        }
+
+        let expectedPeer = confirmRemoval ? first : replacement
+        let registration = Task { try await next.register() }
+        let nextBinding = try await expectedPeer.wire.next(confirmRemoval ? 3 : 0)
+        #expect(nextBinding["To"] == "<sip:271@example.test>")
+        #expect(nextBinding["Expires"] != "0")
+        await expectedPeer.wire.inject(reply(nextBinding, extra: [.init("Require", "outbound")]))
+        try await registration.value
+        #expect(await next.localConnection?.localPort == (confirmRemoval ? 52000 : 52001))
+        await next.disconnect()
+        #expect(await expectedPeer.wire.closed)
+    }
+
     @Test func overlappingClientsCanRetireAndRenewIndependently() async throws {
         let oldPeer = FlowPeer(), newPeer = FlowPeer(port: 52001), otherPeer = FlowPeer(port: 52002)
         let old = try SIPClient(account: flowAccount(), transportFactory: { oldPeer })
@@ -226,15 +313,17 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
     }
 
     @Test(arguments: [true, false])
-    func registrarCanReplaceAnExpiredContact(_ usesGlobalExpiry: Bool) async throws {
+    func registrarConfirmsItsBindingThroughGlobalExpiryOrAReplacementContact(_ usesGlobalExpiry: Bool) async throws {
         let peer = FlowPeer(), client = try SIPClient(account: flowAccount(), transportFactory: { peer })
         let registration = Task { try await client.register() }
         let request = try await peer.wire.next(0)
         let contact = try #require(request["Contact"])
-        var headers: [SIPHeader] = [.init("Require", "outbound"), .init("Contact", contact + ";expires=0")]
+        var headers: [SIPHeader] = [.init("Require", "outbound")]
         if usesGlobalExpiry {
+            headers.append(.init("Contact", contact))
             headers.append(.init("Expires", "120"))
         } else {
+            headers.append(.init("Contact", contact + ";expires=0"))
             let replacement = contact.replacingOccurrences(of: "10.0.0.8:52000", with: "198.51.100.30:51678")
             headers.append(.init("Contact", replacement + ";expires=120"))
         }
@@ -255,7 +344,7 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         let original = try await peer.wire.next(0)
         let contact = try #require(original["Contact"])
         let headers: [SIPHeader] = status == 200
-            ? [.init("Require", "outbound"), .init("Contact", contact + ";expires=0")]
+            ? [.init("Require", "outbound"), .init("Contact", contact + ";expires=0"), .init("Expires", "300")]
             : [.init("Retry-After", "0")]
         await peer.wire.inject(reply(original, status: status, extra: headers))
         do {

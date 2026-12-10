@@ -18,7 +18,7 @@ public protocol SIPTransport: Sendable {
     func close() async
 }
 
-public enum SIPTLSKeepAlivePolicy: Sendable {
+public enum SIPTLSKeepAlivePolicy: Equatable, Sendable {
     /// RFC 5626 Outbound flows close if the peer does not acknowledge a keep-alive.
     case requirePong
     /// Continue sending keep-alives for registrars that do not send a pong.
