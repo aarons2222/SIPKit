@@ -27,6 +27,8 @@ swift run sipkit-probe call 'sip:test-destination@pbx.example.com' 10
 
 Use `"codec": "pcma"` for a single codec or `"codecs": ["opus", "pcma", "pcmu"]` for an ordered list. The example shows the account fields. Alternatively, set `SIPKIT_USER`, `SIPKIT_PASSWORD` and `SIPKIT_DOMAIN`. Optional variables are `SIPKIT_HOST`, `SIPKIT_PORT`, `SIPKIT_MEDIA_ADDRESS` and `SIPKIT_CODEC`.
 
+To inspect a signed-in extension while the iPhone is using the PBX, run `swift run sipkit-probe bindings` with that account's local configuration. This command sends an authenticated REGISTER without a Contact header. It reports the count and remaining lifetime of bindings the registrar returns. It leaves existing bindings unchanged and never prints Contact addresses or credentials.
+
 On a physical iPhone, place and answer calls with each enabled codec. Check two-way audio, mute, hold, keypad tones, Bluetooth routes and switching between two calls. Exercise locked-device incoming calls, answering elsewhere, Wi-Fi to cellular handover, and registration after a long idle interval and sign-out. Record the device, OS, package revision, PBX and results.
 
 ## Rebuild the bundled codec

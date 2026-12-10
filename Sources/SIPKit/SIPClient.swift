@@ -283,6 +283,45 @@ public actor SIPClient {
         }
     }
 
+    /// Query the registrar from a separate connection. Return only the expiry of each binding, when supplied.
+    package static func queryRegistrationBindings(
+        for account: SIPAccount,
+        transportFactory: (@Sendable () -> any SIPTransport)? = nil
+    ) async throws -> [UInt32?] {
+        let client = SIPClient(account: account, transportFactory: transportFactory)
+        do {
+            try await client.connect()
+            let bindings = try await client.fetchRegistrationBindings()
+            await client.disconnect()
+            return bindings
+        } catch {
+            await client.disconnect()
+            throw error
+        }
+    }
+
+    private func fetchRegistrationBindings() async throws -> [UInt32?] {
+        let response = try await authenticatedRequest("REGISTER", callID: nil) {
+            registrationCSeq += 1
+            var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationID,
+                                          cseq: registrationCSeq, from: "<\(account.identity)>;tag=\(registrationTag)",
+                                          to: "<\(account.identity)>")
+            // RFC 3261 §10.2.3 queries the existing bindings when Contact is absent.
+            request["Contact"] = nil
+            request["Allow"] = nil
+            if let via = request["Via"], via.hasSuffix(";alias") {
+                request["Via"] = String(via.dropLast(";alias".count))
+            }
+            return request
+        }
+        guard let status = response.status, (200...299).contains(status) else {
+            throw SIPKitError.sipResponse(response.status ?? 0, "Binding query refused")
+        }
+        return response.values(for: "Contact").flatMap(Self.headerList).map {
+            Self.parameter("expires", in: $0).flatMap(UInt32.init)
+        }
+    }
+
     /// An explicit registration renews the binding on the wire. Concurrent renewals share one transaction.
     public func register() async throws { try await register(forceRefresh: true) }
 
@@ -460,7 +499,8 @@ public actor SIPClient {
             await self?.disconnect()
         }
         defer { deadline.cancel() }
-        if transport is any SIPHandoffTransport {
+        // A lost transport can still have a live binding at the registrar.
+        if transport == nil || transport is any SIPHandoffTransport {
             try await unregister()
             deadline.cancel()
             if let handoff = transport as? any SIPHandoffTransport { await handoff.retainForAccountSwitch() }

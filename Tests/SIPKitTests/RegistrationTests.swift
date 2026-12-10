@@ -41,6 +41,33 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
 }
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct RegistrationTests {
+    @Test(arguments: [false, true]) func bindingQueryAuthenticatesWithoutChangingContacts(_ hasBindings: Bool) async throws {
+        let peer = FlowPeer(), account = try flowAccount("alice")
+        let query = Task { try await SIPClient.queryRegistrationBindings(for: account, transportFactory: { peer }) }
+        let initial = try await peer.wire.next(0)
+        let challenge = SIPHeader("WWW-Authenticate", "Digest realm=\"test\",nonce=\"read\",qop=\"auth\"")
+        await peer.wire.inject(mapped(initial, status: 401, extra: [challenge]))
+        let authenticated = try await peer.wire.next(1)
+        for request in [initial, authenticated] {
+            #expect(request.method == "REGISTER")
+            #expect(request["To"] == "<sip:alice@example.test>")
+            #expect(request.values(for: "Contact").isEmpty)
+            #expect(request["Expires"] == nil && request["Supported"] == nil)
+            #expect(request["Via"]?.hasSuffix(";rport") == true)
+        }
+        #expect(authenticated["Authorization"] != nil)
+        #expect(authenticated["Call-ID"] == initial["Call-ID"])
+        #expect(authenticated.cseq?.number == initial.cseq!.number + 1)
+        let contacts: [SIPHeader] = hasBindings ? [
+            .init("Contact", "<sip:alice@192.0.2.20:5061;transport=tls>;expires=83"),
+            .init("Contact", "<sip:alice@198.51.100.30:5061;transport=tls>")
+        ] : []
+        await peer.wire.inject(reply(authenticated, extra: contacts))
+        #expect(try await query.value == (hasBindings ? [83, nil] : []))
+        #expect(await peer.wire.closed)
+        #expect(await !peer.outbound)
+    }
+
     @Test func legacyTLSRegistrationMatchesChallengeRefreshAndRemoval() async throws {
         var account = try flowAccount("alice")
         account.registrationMode = .legacyTLSContact
@@ -366,6 +393,54 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(try await messages.next() == current)
         #expect(discarded.count == 2)
         await next.close()
+    }
+
+    @Test(arguments: [true, false])
+    func pooledAccountHandoffReconnectsAfterTransportLoss(_ registrarConfirmsRemoval: Bool) async throws {
+        let first = FlowPeer(), replacement = FlowPeer(port: 52001)
+        let transports = FlowSequence([first, replacement])
+        let pool = SIPTLSConnectionPool { _ in transports.next() }
+        var settings = try flowAccount()
+        settings.registrationMode = .legacyTLSContact
+        settings.transactionTimeout = .seconds(30)
+        let account = settings
+        let client = SIPClient(account: account, transportFactory: { pool.transport(for: account) })
+
+        let registration = Task { try await client.register() }
+        let binding = try await first.wire.next(0)
+        await first.wire.inject(reply(binding))
+        try await registration.value
+
+        await first.wire.failConnection()
+        for await event in client.events {
+            if case .disconnected = event { break }
+        }
+        #expect(await client.localConnection == nil)
+
+        let started = ContinuousClock.now
+        let retirement = Task { try await client.retireForAccountSwitch() }
+        let removal = try await replacement.wire.next(0)
+        #expect(removal["Expires"] == "0")
+        #expect(removal.values(for: "Contact") == binding.values(for: "Contact"))
+        #expect(removal["Call-ID"] == binding["Call-ID"])
+
+        let challenge = SIPHeader("WWW-Authenticate", #"Digest realm="test",nonce="handoff",qop="auth""#)
+        await replacement.wire.inject(mapped(removal, status: 401, extra: [challenge]))
+        let authenticated = try await replacement.wire.next(1)
+        #expect(authenticated["Authorization"]?.contains("nc=00000001") == true)
+        #expect(authenticated["Expires"] == "0")
+        #expect(authenticated.values(for: "Contact") == binding.values(for: "Contact"))
+
+        if registrarConfirmsRemoval {
+            await replacement.wire.inject(mapped(authenticated))
+            try await retirement.value
+            #expect(!(await replacement.wire.closed))
+            await pool.closeIdleConnection()
+        } else {
+            await #expect(throws: (any Error).self) { try await retirement.value }
+            #expect(started.duration(to: .now) < .seconds(10))
+        }
+        #expect(await replacement.wire.closed)
     }
 
     @Test func closingIdleConnectionPreservesAnOwnerAndDiscardsARetiredFlow() async throws {

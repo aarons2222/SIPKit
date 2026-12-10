@@ -20,6 +20,15 @@ enum SIPKitProbe {
                     guard encoded.count == 160, decoded.count == 960 else { throw AudioCodecError.invalidFrameSize(decoded.count) }
                     print("SIPKit: \(kind.rtpName), 8 kHz RTP / 48 kHz PCM, 20 ms, \(encoded.count) encoded bytes, \(decoded.count) decoded samples")
                 }
+            case "bindings":
+                var account = try configuredAccount(file: fileConfiguration())
+                account.transactionTimeout = .seconds(8)
+                let bindings = try await SIPClient.queryRegistrationBindings(for: account)
+                print("Registrar returned \(bindings.count) SIP binding(s).")
+                for (index, expiry) in bindings.enumerated() {
+                    let lifetime = expiry.map { "\($0) seconds remaining" } ?? "expiry unavailable"
+                    print("Binding \(index + 1): \(lifetime)")
+                }
             case "register":
                 let client = try SIPClient(account: configuredAccount(file: fileConfiguration()))
                 do {
@@ -35,7 +44,8 @@ enum SIPKitProbe {
                 guard (1...60).contains(seconds) else { throw SIPKitError.invalidState("Call duration must be 1...60 seconds") }
                 try await call(destination: SIPURI(arguments[1]), seconds: seconds)
             default:
-                print("Usage: sipkit-probe self-test | register | call sip:destination@domain [seconds]")
+                print("Usage: sipkit-probe self-test | bindings | register | call sip:destination@domain [seconds]")
+                print("bindings reads the account's current registrar bindings without changing them.")
                 print("PBX commands read a local JSON file via SIPKIT_CONFIG, or SIPKIT_USER/PASSWORD/DOMAIN and optional SIPKIT_HOST/PORT/MEDIA_ADDRESS.")
                 print("call sends a quiet 440 Hz test tone; it does not access the microphone.")
             }
