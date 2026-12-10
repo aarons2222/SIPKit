@@ -13,6 +13,25 @@ private struct UnconfirmedRegistration: Error, CustomStringConvertible {
     let description: String
 }
 
+private final class RegistrationHandoffRelease: @unchecked Sendable {
+    private let lock = NSLock()
+    private let onReady: @Sendable () -> Void
+    private var released = false
+
+    init(_ onReady: @escaping @Sendable () -> Void) { self.onReady = onReady }
+
+    var isReleased: Bool { lock.withLock { released } }
+
+    func release() {
+        let firstRelease = lock.withLock {
+            guard !released else { return false }
+            released = true
+            return true
+        }
+        if firstRelease { onReady() }
+    }
+}
+
 /// Controls how a registration advertises its contact to the registrar.
 public enum SIPRegistrationMode: Sendable, Equatable {
     /// Offer SIP Outbound when the transport supports it.
@@ -482,18 +501,17 @@ public actor SIPClient {
         guard calls.isEmpty else { throw Self.unregisterBusy }
         retired = true
         let operation = Task {
-            let signalAtCompletion: Bool
-            if let registrationMayProceed, let handoff = self.transport as? any SIPHandoffTransport {
-                signalAtCompletion = await !handoff.prepareRegistrationHandoff(callID: self.registrationID,
-                                                                                onReady: registrationMayProceed)
-            } else {
-                signalAtCompletion = true
+            let release = registrationMayProceed.map(RegistrationHandoffRelease.init)
+            if let release, let handoff = self.transport as? any SIPHandoffTransport {
+                await handoff.prepareRegistrationHandoff(callID: self.registrationID) {
+                    release.release()
+                }
             }
-            defer { if signalAtCompletion { registrationMayProceed?() } }
+            defer { release?.release() }
             let result: Result<Void, Error>
             do {
                 if confirmRemoval { try await self.unregister() }
-                else { try await self.removeRegistrationForHandoff() }
+                else { try await self.removeRegistrationForHandoff(release: release) }
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -508,7 +526,7 @@ public actor SIPClient {
         try await operation.value
     }
 
-    private func removeRegistrationForHandoff() async throws {
+    private func removeRegistrationForHandoff(release: RegistrationHandoffRelease?) async throws {
         // A suspended or unreachable connection must not hold the next account's setup.
         let expiresAt = ContinuousClock.now + .seconds(3)
         let deadline = Task { [weak self] in
@@ -531,13 +549,14 @@ public actor SIPClient {
         do {
             try await unregister()
         } catch {
-            guard startedOnPooledTransport, !registrationContacts.isEmpty,
+            // A replacement account may already own the transport after the removal was sent.
+            guard release?.isReleased != true, startedOnPooledTransport, !registrationContacts.isEmpty,
                   registrationIntent == removalIntent, ContinuousClock.now < expiresAt else { throw error }
             // A failed write can report a broken connection before its receive stream closes.
             if let failure = error as? SIPKitError, case .transport = failure {
                 await connectionLost(String(describing: failure), generation: originalConnection)
             }
-            guard transport == nil, registrationIntent == removalIntent,
+            guard release?.isReleased != true, transport == nil, registrationIntent == removalIntent,
                   ContinuousClock.now < expiresAt else { throw error }
             try await unregister()
         }

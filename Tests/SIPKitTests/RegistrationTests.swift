@@ -461,6 +461,27 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await next.disconnect()
     }
 
+    @Test func handoffWaitsForFallbackRemovalIfTheWriteFails() async throws {
+        let first = FlowPeer(failsRemovalWrite: true), replacement = FlowPeer(port: 52001)
+        let transports = FlowSequence([first, replacement])
+        let pool = SIPTLSConnectionPool { _ in transports.next() }
+        let account = try flowAccount("271")
+        let old = SIPClient(account: account, transportFactory: { pool.transport(for: account) })
+        let registration = Task { try await old.register() }
+        let binding = try await first.wire.next(0)
+        await first.wire.inject(reply(binding, extra: [.init("Require", "outbound")]))
+        try await registration.value
+
+        let notifications = InviteDiscardCounter()
+        let retirement = Task { try await old.retireForAccountSwitch { notifications.increment() } }
+        let removal = try await replacement.wire.next(0)
+        #expect(removal["Expires"] == "0" && removal["Contact"] == binding["Contact"])
+        #expect(notifications.count == 0)
+        await replacement.wire.inject(reply(removal))
+        try await retirement.value
+        #expect(notifications.count == 1)
+    }
+
     @Test func aPreviousAccountInviteIsReportedWithoutReachingTheNewOwner() async throws {
         let peer = FlowPeer(), discarded = InviteDiscardCounter()
         let pool = SIPTLSConnectionPool(onDiscardedPreviousAccountInvite: { discarded.increment() }) { _ in peer }

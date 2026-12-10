@@ -1,7 +1,7 @@
 import Foundation
 
 protocol SIPHandoffTransport: SIPOutboundTransport {
-    func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async -> Bool
+    func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async
     func retainForAccountSwitch() async
 }
 
@@ -187,12 +187,11 @@ public actor SIPTLSConnectionPool {
         return callIDs.count == 1 ? callIDs.first : nil
     }
 
-    private func prepareRegistrationHandoff(owner id: UUID, callID: String, onReady: @escaping @Sendable () -> Void) -> Bool {
+    private func prepareRegistrationHandoff(owner id: UUID, callID: String, onReady: @escaping @Sendable () -> Void) {
         guard let flow, let owner = flow.owner, owner.id == id, flow.connection != nil,
               owner.handoff == nil, !callID.isEmpty, flow.retiringOwners[callID] == nil, !flow.finishedHandoffs.contains(callID),
-              flow.retiringOwners.count < Self.maximumRetiringOwners else { return false }
+              flow.retiringOwners.count < Self.maximumRetiringOwners else { return }
         self.flow?.owner?.handoff = RegistrationHandoff(callID: callID, onReady: onReady)
-        return true
     }
 
     private func keepAlive(owner id: UUID, outbound: Bool, flowTimer: UInt32?) async {
@@ -221,7 +220,6 @@ public actor SIPTLSConnectionPool {
         self.flow?.owner = nil
         owner.messages.finish()
         scheduleIdleExpiry(for: flow.id)
-        owner.handoff?.onReady()
     }
 
     private func releaseRetiringOwner(callID: String, error: Error? = nil) async {
@@ -266,7 +264,6 @@ public actor SIPTLSConnectionPool {
         for retiring in flow.retiringOwners.values {
             retiring.messages.finish(throwing: error)
         }
-        flow.owner?.handoff?.onReady()
         return flow.transport
     }
 
@@ -299,7 +296,7 @@ public actor SIPTLSConnectionPool {
         func setRegistrationKeepAlive(outbound: Bool, flowTimer: UInt32?) async {
             await pool.keepAlive(owner: owner.id, outbound: outbound, flowTimer: flowTimer)
         }
-        func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async -> Bool {
+        func prepareRegistrationHandoff(callID: String, onReady: @escaping @Sendable () -> Void) async {
             await pool.prepareRegistrationHandoff(owner: owner.id, callID: callID, onReady: onReady)
         }
         func retainForAccountSwitch() async { await pool.retain(owner: owner.id) }
