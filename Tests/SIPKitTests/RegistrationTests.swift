@@ -335,6 +335,49 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         #expect(await expectedPeer.wire.closed)
     }
 
+    @Test func closingIdleConnectionPreservesAnOwnerAndDiscardsARetiredFlow() async throws {
+        let first = FlowPeer(), replacement = FlowPeer(port: 52001)
+        let transports = FlowSequence([first, replacement])
+        let pool = SIPTLSConnectionPool { _ in transports.next() }
+        var settings = try flowAccount()
+        settings.registrationMode = .legacyTLSContact
+        let firstAccount = settings
+        let firstClient = SIPClient(account: firstAccount, transportFactory: { pool.transport(for: firstAccount) })
+
+        let registration = Task { try await firstClient.register() }
+        let binding = try await first.wire.next(0)
+        await first.wire.inject(reply(binding))
+        try await registration.value
+
+        await pool.closeIdleConnection()
+        #expect(!(await first.wire.closed))
+
+        let retirement = Task { try await firstClient.retireForAccountSwitch() }
+        let removal = try await first.wire.next(1)
+        #expect(removal["Expires"] == "0")
+        #expect(removal["Contact"] == binding["Contact"])
+        await pool.closeIdleConnection()
+        #expect(!(await first.wire.closed))
+
+        await first.wire.inject(reply(removal))
+        try await retirement.value
+        #expect(!(await first.wire.closed))
+        await pool.closeIdleConnection()
+        #expect(await first.wire.closed)
+
+        var nextSettings = try flowAccount("271")
+        nextSettings.registrationMode = .legacyTLSContact
+        let nextAccount = nextSettings
+        let nextClient = SIPClient(account: nextAccount, transportFactory: { pool.transport(for: nextAccount) })
+        let nextRegistration = Task { try await nextClient.register() }
+        let nextBinding = try await replacement.wire.next(0)
+        #expect(nextBinding["To"] == "<sip:271@example.test>")
+        await replacement.wire.inject(reply(nextBinding))
+        try await nextRegistration.value
+        #expect(await nextClient.localConnection?.localPort == 52001)
+        await nextClient.disconnect()
+    }
+
     @Test func overlappingClientsCanRetireAndRenewIndependently() async throws {
         let oldPeer = FlowPeer(), newPeer = FlowPeer(port: 52001), otherPeer = FlowPeer(port: 52002)
         let old = try SIPClient(account: flowAccount(), transportFactory: { oldPeer })
