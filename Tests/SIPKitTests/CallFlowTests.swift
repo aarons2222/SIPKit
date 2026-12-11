@@ -656,10 +656,15 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await peer.inject(reply(invite, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"proxy\",nonce=\"proxy-nonce\",qop=\"auth\"")]))
         #expect(try await peer.next(1).method == "ACK")
         let proxyRetry = try await peer.next(2); #expect(proxyRetry["Proxy-Authorization"] != nil)
+        #expect(proxyRetry["Proxy-Authorization"]?.contains("nc=00000001") == true)
         await peer.inject(reply(proxyRetry, status: 401, extra: [.init("WWW-Authenticate", "Digest realm=\"registrar\",nonce=\"registrar-nonce\",qop=\"auth\"")]))
         #expect(try await peer.next(3).method == "ACK")
         let authorized = try await peer.next(4)
         #expect(authorized["Proxy-Authorization"] != nil); #expect(authorized["Authorization"] != nil)
+        // Each retry answers every challenge afresh; reusing a nonce advances only its own count.
+        #expect(authorized["Proxy-Authorization"]?.contains("nc=00000002") == true)
+        #expect(authorized["Proxy-Authorization"] != proxyRetry["Proxy-Authorization"])
+        #expect(authorized["Authorization"]?.contains("nc=00000001") == true)
         await peer.inject(reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
         #expect(try await peer.next(5).method == "ACK")
         _ = try await nextCall(.active, events: &events)
@@ -835,6 +840,27 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(retry.method == "BYE"); #expect(retry["Proxy-Authorization"] != nil)
         await peer.inject(reply(retry)); try await first.value; try await second.value
         #expect(await peer.count == 4); await client.disconnect()
+    }
+
+    @Test func inDialogRetriesCountEachNonceSeparately() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator(); try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await peer.next(1); _ = try await nextCall(.active, events: &events)
+        let hangUp = Task { try await client.hangUp(id) }
+        let bye = try await peer.next(2)
+        await peer.inject(reply(bye, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"proxy\",nonce=\"p\",qop=\"auth\"")]))
+        let proxied = try await peer.next(3)
+        #expect(proxied["Proxy-Authorization"]?.contains("nc=00000001") == true)
+        await peer.inject(reply(proxied, status: 401, extra: [.init("WWW-Authenticate", "Digest realm=\"registrar\",nonce=\"r\",qop=\"auth\"")]))
+        let authorized = try await peer.next(4)
+        #expect(authorized.method == "BYE")
+        #expect(authorized["Proxy-Authorization"]?.contains("nc=00000002") == true)
+        #expect(authorized["Authorization"]?.contains("nc=00000001") == true)
+        await peer.inject(reply(authorized)); try await hangUp.value
+        await client.disconnect()
     }
 
     @Test func invalidAnswerIsACKedAndClosedInsteadOfLeavingPeerLive() async throws {
