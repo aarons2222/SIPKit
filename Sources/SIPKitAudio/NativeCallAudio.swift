@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import OSLog
 import SIPKitMedia
 
 public enum CallAudioError: Error { case invalidFormat; case converterUnavailable }
@@ -16,8 +17,14 @@ public final class NativeCallAudio {
     private var queuedPlayback = 0
     private var generation = UUID()
     private var hasStarted = false
-    private var currentSession: RTPAudioSession?
+    private var requestedSession: RTPAudioSession?
+    private let restartScheduler = AudioRestartScheduler()
     private let configurationObservation = AudioConfigurationObservation()
+    #if os(iOS)
+    private let routeObservation = AudioConfigurationObservation()
+    private var lastRouteIdentity: String?
+    #endif
+    private static let logger = Logger(subsystem: "SIPKit", category: "Audio")
     public var running: Bool { hasStarted && engine.isRunning }
 
     public init() {
@@ -25,9 +32,16 @@ public final class NativeCallAudio {
         configurationObservation.token = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main,
             using: CallAudioCallbacks.configurationChange { [weak self] in
-                guard let self, self.hasStarted, !self.engine.isRunning, let session = self.currentSession else { return }
-                do { try self.start(session: session) } catch { self.stop() }
+                guard let self, self.hasStarted, !self.engine.isRunning else { return }
+                self.scheduleRestart(reason: "audio engine configuration changed")
             })
+        #if os(iOS)
+        routeObservation.token = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main,
+            using: CallAudioCallbacks.routeChange { [weak self] reason in
+                self?.handleRouteChange(reason)
+            })
+        #endif
     }
     deinit {
         sendTask?.cancel(); playbackTask?.cancel(); capture?.finish()
@@ -42,48 +56,107 @@ public final class NativeCallAudio {
         #endif
     }
     public func start(session: RTPAudioSession) throws {
-        stop()
+        restartScheduler.cancel()
+        requestedSession = session
+        do {
+            try startAudio(session: session)
+        } catch {
+            scheduleRestart(reason: "audio could not start")
+            throw error
+        }
+    }
+    private func startAudio(session: RTPAudioSession) throws {
+        stopAudio()
         let generation = UUID(); self.generation = generation
-        try engine.inputNode.setVoiceProcessingEnabled(true)
-        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
-              let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
-                                              channels: 1, interleaved: false) else { throw CallAudioError.invalidFormat }
-        let processor = try CaptureProcessor(input: inputFormat, output: outputFormat, muteState: session.muteState)
-        capture = processor
-        engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
-        engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat,
-                                    block: CallAudioCallbacks.inputTap(processor: processor))
-        installedTap = true
-        do { try engine.start() } catch { stop(); throw error }
-        player.play(); hasStarted = true; currentSession = session
-        sendTask = Task { [weak self] in
-            for await samples in processor.frames {
-                guard !Task.isCancelled, let self, self.generation == generation else { break }
-                do { try await session.send(samples: samples) }
-                catch {
-                    // UDP errors during a route change must not permanently silence
-                    // an otherwise live call. Signalling owns connection recovery.
-                    if error is POSIXError, !Task.isCancelled, self.generation == generation { continue }
-                    if self.generation == generation { self.stop() }
-                    break
+        do {
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+            let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+                  let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                                  channels: 1, interleaved: false) else { throw CallAudioError.invalidFormat }
+            let processor = try CaptureProcessor(input: inputFormat, output: outputFormat, muteState: session.muteState)
+            capture = processor
+            engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
+            engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat,
+                                        block: CallAudioCallbacks.inputTap(processor: processor))
+            installedTap = true
+            try engine.start()
+            player.play(); hasStarted = true
+            #if os(iOS)
+            lastRouteIdentity = Self.routeIdentity(AVAudioSession.sharedInstance())
+            #endif
+            sendTask = Task { [weak self] in
+                for await samples in processor.frames {
+                    guard !Task.isCancelled, let self, self.generation == generation else { break }
+                    do { try await session.send(samples: samples) }
+                    catch {
+                        // UDP errors during a route change must not permanently silence
+                        // an otherwise live call. Signalling owns connection recovery.
+                        if error is POSIXError, !Task.isCancelled, self.generation == generation { continue }
+                        if self.generation == generation { self.stop() }
+                        break
+                    }
                 }
             }
-        }
-        playbackTask = Task { [weak self] in
-            let frames = await session.audioFrames()
-            for await samples in frames {
-                guard !Task.isCancelled, let self, self.generation == generation else { break }
-                self.play(samples, format: outputFormat, generation: generation)
+            playbackTask = Task { [weak self] in
+                let frames = await session.audioFrames()
+                for await samples in frames {
+                    guard !Task.isCancelled, let self, self.generation == generation else { break }
+                    self.play(samples, format: outputFormat, generation: generation)
+                }
             }
+        } catch {
+            stopAudio()
+            throw error
         }
     }
     public func stop() {
-        hasStarted = false; currentSession = nil
+        requestedSession = nil
+        restartScheduler.cancel()
+        stopAudio()
+    }
+    private func stopAudio() {
+        hasStarted = false
         generation = UUID(); sendTask?.cancel(); sendTask = nil; playbackTask?.cancel(); playbackTask = nil
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         capture?.finish(); capture = nil; player.stop(); engine.stop(); queuedPlayback = 0
     }
+    private func scheduleRestart(reason: String) {
+        guard requestedSession != nil else { return }
+        restartScheduler.schedule { [weak self] in
+            guard let self, let session = self.requestedSession else { return }
+            do {
+                try self.startAudio(session: session)
+                Self.logger.info("Recovered call audio after \(reason, privacy: .public)")
+            } catch {
+                Self.logger.error("Call audio recovery failed after \(reason, privacy: .public): \(String(describing: error), privacy: .public)")
+                throw error
+            }
+        }
+    }
+    #if os(iOS)
+    private func handleRouteChange(_ reasonValue: UInt?) {
+        guard requestedSession != nil,
+              let reasonValue, let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
+        let currentRoute = Self.routeIdentity(AVAudioSession.sharedInstance())
+        let changed = currentRoute != lastRouteIdentity
+        lastRouteIdentity = currentRoute
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable:
+            scheduleRestart(reason: "audio device changed")
+        case .routeConfigurationChange where changed:
+            scheduleRestart(reason: "audio route configuration changed")
+        default:
+            break
+        }
+    }
+    private static func routeIdentity(_ session: AVAudioSession) -> String {
+        func ports(_ ports: [AVAudioSessionPortDescription]) -> String {
+            ports.map { "\($0.portType.rawValue):\($0.uid)" }.sorted().joined(separator: ",")
+        }
+        return "\(ports(session.currentRoute.inputs))|\(ports(session.currentRoute.outputs))|\(session.sampleRate)|\(session.inputNumberOfChannels)|\(session.outputNumberOfChannels)"
+    }
+    #endif
     public func setSpeaker(_ enabled: Bool) throws {
         #if os(iOS)
         try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
@@ -122,6 +195,17 @@ enum CallAudioCallbacks {
     ) -> @Sendable (Notification) -> Void {
         { @Sendable _ in Task { @MainActor in action() } }
     }
+
+    #if os(iOS)
+    nonisolated static func routeChange(
+        _ action: @escaping @MainActor @Sendable (UInt?) -> Void
+    ) -> @Sendable (Notification) -> Void {
+        { @Sendable notification in
+            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+            Task { @MainActor in action(reason) }
+        }
+    }
+    #endif
 }
 
 private final class AudioConfigurationObservation: @unchecked Sendable {
