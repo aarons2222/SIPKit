@@ -46,6 +46,10 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     #expect(challenge.realm == "a,b")
     #expect(throws: SIPKitError.self) { try challenge.authorization(username: "u", password: "p", method: "REGISTER", uri: SIPURI("sip:example.com")) }
 }
+@Test func digestIgnoresEmptyListElements() throws {
+    let challenge = try DigestChallenge("Digest realm=\"r\", , nonce=\"n\", qop=\"auth, \",")
+    #expect(challenge.realm == "r" && challenge.nonce == "n" && challenge.qop == ["auth"])
+}
 @Test func opusOfferIsValidForMonoAndRoundTrips() throws {
     let offer = try OpusSDP.offer(address: "192.0.2.10", port: 40000)
     let encoded = try offer.encoded(); let parsed = try SessionDescription(data: encoded)
