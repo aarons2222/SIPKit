@@ -367,8 +367,9 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
     @Test func expirySendsByeWhenThePeerDoesNotRefresh() async throws {
         let peer = TestTransport()
         let (ticks, clock) = AsyncStream<Void>.makeStream()
+        // The non-refresher ends a 90-second session min(32, 90 / 3) seconds early.
         let client = try SIPClient(account: account(), transportFactory: { peer }, sessionTimerSleep: { delay in
-            if delay == .seconds(90) {
+            if delay == .seconds(60) {
                 var iterator = ticks.makeAsyncIterator()
                 _ = await iterator.next()
             } else { try await Task.sleep(for: delay) }
