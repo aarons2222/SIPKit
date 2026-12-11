@@ -1,6 +1,27 @@
 import CryptoKit
 import Foundation
 
+/// Outstanding proxy and server challenges for one request's retries. Every retry
+/// answers each challenge afresh, counting uses per nonce (RFC 7616 section 3.4).
+struct DigestCredentials {
+    private var proxy: DigestChallenge?
+    private var server: DigestChallenge?
+    private var nonceCounts: [String: UInt32] = [:]
+
+    mutating func record(_ challenge: DigestChallenge, proxy isProxy: Bool) {
+        if isProxy { proxy = challenge } else { server = challenge }
+    }
+
+    mutating func apply(to request: inout SIPMessage, account: SIPAccount, method: String, uri: SIPURI) throws {
+        for (header, challenge) in [("Proxy-Authorization", proxy), ("Authorization", server)] {
+            guard let challenge else { continue }
+            let key = header + ":" + challenge.nonce
+            nonceCounts[key, default: 0] += 1
+            request[header] = try account.authorize(challenge, method: method, uri: uri, nonceCount: nonceCounts[key]!)
+        }
+    }
+}
+
 public struct DigestChallenge: Sendable, Equatable {
     public let realm: String
     public let nonce: String
