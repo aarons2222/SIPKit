@@ -228,6 +228,7 @@ extension SIPClient {
 
     private func performOutgoing(_ id: UUID) async {
         do {
+            var credentials = DigestCredentials()
             for attempt in 0..<4 {
                 guard let record = dialogs.records[id], record.endedAt == nil else { return }
                 let request = record.invite
@@ -247,15 +248,13 @@ extension SIPClient {
                                                 from: next.localHeader, to: next.remoteHeader)
                     retry.body = request.body; retry["Content-Type"] = "application/sdp"
                     retry.headers += request.headers.filter {
-                        ["route", "authorization", "proxy-authorization", "session-expires", "min-se"]
-                            .contains(SIPHeader.canonical($0.name))
+                        ["route", "session-expires", "min-se"].contains(SIPHeader.canonical($0.name))
                     }
                     if challenging {
                         let proxy = status == 407
-                        let challenge = try Self.challenge(from: response, proxy: proxy)
-                        retry[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(
-                            challenge, method: "INVITE", uri: requestURI, nonceCount: UInt32(attempt + 1))
+                        credentials.record(try Self.challenge(from: response, proxy: proxy), proxy: proxy)
                     }
+                    try credentials.apply(to: &retry, account: account, method: "INVITE", uri: requestURI)
                     if let minimum { SessionTimer.applyMinimum(minimum, to: &retry) }
                     next.invite = retry
                     next.receivedProvisional = false; next.cancelSent = false
@@ -316,19 +315,21 @@ extension SIPClient {
         return response
     }
     func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> SIPMessage {
-        var authorization: [String: String] = [:]
+        var credentials = DigestCredentials()
         var retryMinimum: UInt32?
         for attempt in 0..<4 {
             var request = try make()
-            for (name, value) in authorization { request[name] = value }
+            if case .request(_, let uri) = request.startLine {
+                try credentials.apply(to: &request, account: account, method: method, uri: uri)
+            }
             if let retryMinimum { SessionTimer.applyMinimum(retryMinimum, to: &request) }
             let response = try await transact(request, callID: callID)
             if method == "INVITE", let status = response.status, status >= 300 { try await sendFailureACK(request: request, response: response) }
             if response.status == 401 || response.status == 407 {
                 let proxy = response.status == 407
                 let challenge = try Self.challenge(from: response, proxy: proxy)
-                guard case .request(_, let uri) = request.startLine else { throw SIPKitError.invalidState("Missing request URI") }
-                authorization[proxy ? "Proxy-Authorization" : "Authorization"] = try account.authorize(challenge, method: method, uri: uri, nonceCount: UInt32(attempt + 1))
+                guard case .request = request.startLine else { throw SIPKitError.invalidState("Missing request URI") }
+                credentials.record(challenge, proxy: proxy)
                 continue
             }
             if attempt < 3, let minimum = try SessionTimer.retryMinimum(in: response, request: request) {
