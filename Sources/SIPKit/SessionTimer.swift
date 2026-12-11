@@ -42,6 +42,10 @@ struct SessionTimer: Equatable, Sendable {
         return headers
     }
 
+    /// Seconds until an unrefreshed session ends. The side that does not refresh sends
+    /// BYE slightly early, by min(32, interval / 3) seconds (RFC 4028 section 10).
+    var expirySeconds: UInt32 { localRefreshes ? interval : interval - min(32, interval / 3) }
+
     var requestValue: String { "\(interval);refresher=\(localRefreshes ? "uac" : "uas")" }
 
     static func retryMinimum(in response: SIPMessage, request: SIPMessage) throws -> UInt32? {

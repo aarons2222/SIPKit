@@ -497,7 +497,7 @@ extension SIPClient {
         guard let timer else { return }
         let token = UUID(), sleep = sessionTimerSleep
         let expiry = Task { [weak self] in
-            do { try await sleep(.seconds(timer.interval)) } catch { return }
+            do { try await sleep(.seconds(timer.expirySeconds)) } catch { return }
             guard !Task.isCancelled else { return }
             await self?.expireSession(id, token: token)
         }
