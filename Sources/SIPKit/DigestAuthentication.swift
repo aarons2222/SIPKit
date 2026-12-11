@@ -38,6 +38,7 @@ public struct DigestChallenge: Sendable, Equatable {
         }
         self.realm = realm; self.nonce = nonce; algorithm = fields["algorithm"] ?? "MD5"
         qop = (fields["qop"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty }
         opaque = fields["opaque"]; stale = fields["stale"]?.lowercased() == "true"
     }
 
@@ -84,7 +85,8 @@ public struct DigestChallenge: Sendable, Equatable {
         guard !quoted, !escaped else { throw SIPKitError.authentication("Unterminated Digest parameter") }
         fields.append(current)
         var result: [String: String] = [:]
-        for field in fields {
+        // RFC 7235 list syntax requires ignoring empty elements, such as a trailing comma.
+        for field in fields where !field.trimmingCharacters(in: .whitespaces).isEmpty {
             let parts = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2 else { throw SIPKitError.authentication("Invalid Digest parameter") }
             let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
