@@ -730,6 +730,30 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await client.disconnect()
     }
 
+    @Test func acknowledgedCancelDoesNotKeepACallSlotUntilRingingTimeout() async throws {
+        var config = try account(timeout: .milliseconds(200))
+        config.inviteRingingTimeout = .seconds(10)
+        let peer = TestTransport(), client = SIPClient(account: config, transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, status: 180))
+        _ = try await nextCall(.ringing, events: &events)
+        try await client.hangUp(id)
+        let cancel = try await peer.next(1)
+        #expect(cancel.method == "CANCEL")
+        await peer.inject(reply(cancel))
+        let limit = ContinuousClock.now + .seconds(2)
+        while !(await client.calls.isEmpty), ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(await client.calls.isEmpty)
+        #expect(try await nextCall(.ended, events: &events).endReason == .cancelled)
+        await peer.inject(reply(invite, status: 487))
+        let ack = try await peer.next(2)
+        #expect(ack.method == "ACK" && ack["Via"] == invite["Via"])
+        await client.disconnect()
+    }
+
     @Test func cancellingAfterRingingDoesNotWaitForAnotherProvisional() async throws {
         let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
         var events = client.events.makeAsyncIterator(); try await client.connect()
@@ -1390,6 +1414,119 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(try await peer.next(3) == accepted)
         await peer.inject(try inDialog("ACK", invite: invite, to: accepted["To"]!, sequence: 42))
         #expect(try await nextCall(.active, events: &events).id == call.id)
+        await client.disconnect()
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct IncomingLifecycleTests {
+    @Test func twoRegisteredAccountsCanReceiveCallsIndependently() async throws {
+        let first = TestTransport(), second = TestTransport()
+        let a = try SIPClient(account: account(), transportFactory: { first })
+        let b = try SIPClient(account: SIPAccount(username: "101", password: "test", domain: "example.com"),
+                              transportFactory: { second })
+        var aEvents = a.events.makeAsyncIterator(), bEvents = b.events.makeAsyncIterator()
+        let registrationA = Task { try await a.register() }
+        let registrationB = Task { try await b.register() }
+        await first.inject(reply(try await first.next(0)))
+        await second.inject(reply(try await second.next(0)))
+        try await registrationA.value
+        try await registrationB.value
+        var secondInvite = try incoming(callID: "for-b")
+        secondInvite.startLine = .request(method: "INVITE", uri: try SIPURI("sip:101@example.com"))
+        secondInvite["To"] = "<sip:101@example.com>"
+        await second.inject(secondInvite)
+        let bCall = try await nextCall(.incoming, events: &bEvents)
+        #expect(bCall.dialogID == "for-b")
+        #expect(await a.calls.isEmpty)
+        await first.inject(try incoming(callID: "for-a"))
+        let aCall = try await nextCall(.incoming, events: &aEvents)
+        #expect(aCall.dialogID == "for-a")
+        try await a.reject(aCall.id)
+        #expect(await b.calls == [bCall])
+        try await b.reject(bCall.id)
+        await a.disconnect()
+        await b.disconnect()
+    }
+
+    @Test func answeringCancelsTheIncomingDeadline() async throws {
+        var config = try account()
+        config.inviteRingingTimeout = .milliseconds(250)
+        let peer = TestTransport(), client = SIPClient(account: config, transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        let answer = try await client.audioAnswer(call.id, port: 41000)
+        try await client.answer(call.id, description: answer)
+        let accepted = try await peer.next(1)
+        await peer.inject(try inDialog("ACK", invite: invite, to: #require(accepted["To"]), sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(await client.calls.first?.phase == .active)
+        #expect(await peer.count == 2)
+        await client.disconnect()
+    }
+
+    @Test func unansweredInviteExpiresAndRetransmitsItsFinalResponse() async throws {
+        var config = try account()
+        config.inviteRingingTimeout = .milliseconds(200)
+        let peer = TestTransport(), client = SIPClient(account: config, transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.ring(call.id)
+        let ringing = try await peer.next(1)
+        let timeout = try await peer.next(2)
+        #expect(timeout.status == 487)
+        #expect(timeout["To"] == ringing["To"])
+        #expect(await client.calls.isEmpty)
+        let ended = try await nextCall(.ended, events: &events)
+        #expect(ended.id == call.id && ended.lastStatus == 487 && ended.endReason == .cancelled)
+        await peer.inject(invite)
+        #expect(try await peer.next(3) == timeout)
+        await client.disconnect()
+    }
+
+    @Test func alreadyExpiredInvitationNeverRings() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var invite = try incoming()
+        invite["Expires"] = "0"
+        await peer.inject(invite)
+        #expect(try await peer.next(0).status == 487)
+        #expect(await client.calls.isEmpty)
+        await client.disconnect()
+    }
+
+    @Test func ringingCanBeRetriedAfterAFailedWrite() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        await peer.inject(try incoming())
+        let call = try await nextCall(.incoming, events: &events)
+        await peer.failNextResponse(180)
+        await #expect(throws: SIPKitError.self) { try await client.ring(call.id) }
+        #expect(await client.calls.first?.phase == .incoming)
+        try await client.ring(call.id)
+        #expect(await peer.count == 3)
+        #expect(await client.calls.first?.phase == .ringing)
+        await client.disconnect()
+    }
+
+    @Test func repeatedFailureResponseGetsTheSameACK() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        _ = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 40000))
+        let invite = try await peer.next(0)
+        let busy = reply(invite, status: 486)
+        await peer.inject(busy)
+        let ack = try await peer.next(1)
+        #expect(ack.method == "ACK")
+        await peer.inject(busy)
+        #expect(try await peer.next(2) == ack)
         await client.disconnect()
     }
 }

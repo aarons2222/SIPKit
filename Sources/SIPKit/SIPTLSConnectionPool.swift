@@ -34,7 +34,15 @@ public actor SIPTLSConnectionPool {
         var owner: Owner?
         var retiringOwners: [String: Owner] = [:]
         var finishedHandoffs: [String] = []
-        var previousUser: String?
+        // Late requests can cross several fast switches on the same connection.
+        var previousUsers: [String] = []
+
+        mutating func remember(_ user: String?) {
+            guard let user else { return }
+            previousUsers.removeAll { $0 == user }
+            previousUsers.append(user)
+            if previousUsers.count > 32 { previousUsers.removeFirst() }
+        }
         var connection: SIPConnectionInfo?
         var receiving: Task<Void, Never>?
         var expiry: Task<Void, Never>?
@@ -134,9 +142,9 @@ public actor SIPTLSConnectionPool {
         guard let owner = flow.owner else { return }
         if case .request("INVITE", let target) = message.startLine, target.user != owner.user {
             let recipient = message["To"].flatMap { try? SIPClient.addressURI($0) }?.user
-            let previousUsers = [flow.previousUser] + flow.retiringOwners.values.map(\.user)
+            let previousUsers = flow.previousUsers + flow.retiringOwners.values.compactMap(\.user)
             if previousUsers.contains(where: { previous in
-                guard let previous, previous != owner.user else { return false }
+                guard previous != owner.user else { return false }
                 return previous == target.user || previous == recipient
             }) {
                 onDiscardedPreviousAccountInvite?()
@@ -174,7 +182,7 @@ public actor SIPTLSConnectionPool {
         guard self.flow?.id == flow.id, var owner = self.flow?.owner, owner.id == id else { return }
         owner.handoff = nil
         self.flow?.retiringOwners[handoff.callID] = owner
-        self.flow?.previousUser = owner.user
+        self.flow?.remember(owner.user)
         self.flow?.owner = nil
         scheduleIdleExpiry(for: flow.id)
         handoff.onReady()
@@ -216,7 +224,7 @@ public actor SIPTLSConnectionPool {
         }
         guard let owner = flow.owner, owner.id == id else { return }
         guard owner.retainOnClose else { await closeFlow(); return }
-        self.flow?.previousUser = owner.user
+        self.flow?.remember(owner.user)
         self.flow?.owner = nil
         owner.messages.finish()
         scheduleIdleExpiry(for: flow.id)

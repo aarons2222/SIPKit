@@ -52,7 +52,9 @@ nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AV
 }
 ```
 
-For a push-first incoming call, promptly report the push to CallKit and keep its UUID. Map the matching SIP dialog to that UUID once the INVITE arrives. On Answer, call `answer(_:)` with the SIP call ID. Incoming calls move from `.connecting` to `.active` when the peer acknowledges the answer. Keep one consumer for the event stream and distribute updates to your views from that consumer. If the consumer falls behind far enough to overflow the stream, the endpoint disconnects. After the stream ends, create a new endpoint before registering again.
+For a push-first incoming call, promptly report the push to CallKit and keep its UUID. Map the matching SIP dialog to that UUID once the INVITE arrives. On Answer, call `answer(_:)` with the SIP call ID. Incoming calls move from `.connecting` to `.active` when the peer acknowledges the answer. An unanswered incoming call expires at the earlier of the peer's INVITE expiry and `SIPAccount.inviteRingingTimeout` (180 seconds by default). SIPKit reports the timeout as `.ended` with reason `.cancelled` and status 487. End the matching CallKit call when you receive a terminal event.
+
+Keep one consumer for the event stream and distribute updates to your views from that consumer. If the consumer falls behind far enough to overflow the stream, the endpoint disconnects. After the stream ends, create a new endpoint before registering again.
 
 ### Call controls and shutdown
 
@@ -68,7 +70,9 @@ Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMed
 
 For sign-out, call `try await client.retire()`. SIPKit unregisters the idle account, closes its connection and finishes its event stream. If unregistration fails, retirement closes the connection and reports the error.
 
-For a coordinator that switches between idle accounts, retain one `SIPTLSConnectionPool` and pass `{ pool.transport(for: account) }` as each client's transport factory. Await `retireForAccountSwitch()` before registering the next client. A successful removal lets the next client reuse TLS with the same registrar. A failed removal closes the connection so the next client can open a fresh one.
+To receive incoming SIP calls on several signed-in accounts at once, retain one endpoint and a separate live transport per account. Changing the selected account in the UI should only change the default for outgoing calls. The app still needs its own push delivery and account selection logic for suspended devices.
+
+A connection pool has a single current owner. Retiring an account removes its registration and makes that client unusable. For a coordinator that switches between idle accounts, retain one `SIPTLSConnectionPool` and pass `{ pool.transport(for: account) }` as each client's transport factory. Await `retireForAccountSwitch()` before registering the next client. A successful removal lets the next client reuse TLS with the same registrar. A failed removal closes the connection so the next client can open a fresh one. The callback overload allows a different account to register before the prior removal is confirmed. Always check the final result. On a dedicated non-pooled transport the fast handoff sends a single best-effort removal. Use `retire()` when confirmation is required.
 
 Calling `register()` explicitly asks the registrar to renew the account. The built-in TLS transport shares an installation identifier across launches and assigns independent flow IDs when two clients overlap for the same account. An app that already owns a stable SIP instance UUID can supply it through `SIPAccount.registrationInstanceID`. Keep each account’s PushKit token registration and incoming-call preference in your app’s sign-in and update flow.
 
@@ -80,7 +84,9 @@ The client uses system-trusted TLS and Digest registration. When an incoming INV
 
 The TLS transport expects a keep-alive pong on negotiated SIP Outbound flows. If your registrar retains the flow but omits the pong, set `account.tlsKeepAlivePolicy = .sendOnly` on the `SIPAccount` before creating its `SIPClient`.
 
-After a network change, wait for a usable route before calling `recoverConnection()`. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
+SIPPhone creates its audio engine when starting audio. Set `onAudioError` to handle media setup failures, asynchronous audio send failures and route changes that exhaust the automatic retries.
+
+After a network change, wait for a usable route before calling `recoverConnection()`. If an incoming call is awaiting an answer or ACK on a connected flow, SIPPhone preserves that flow. If the route still needs replacing, retry after the call connects or ends. A confirmed call can remain in `.recovering` for up to 60 seconds while the client replaces the TLS connection and renegotiates media.
 
 SIPKit retries transient registration failures with backoff. If a registration times out, the retry opens a fresh TLS connection. When the phone’s contact address changes, the registration asks the PBX to expire the phone’s earlier contact. After sign-out, a network recovery callback leaves the account signed out. The application still initiates recovery for active calls.
 

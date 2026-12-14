@@ -25,6 +25,7 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     public var onMessageWaiting: (@Sendable (Int) -> Void)?
     public var tlsKeepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong
     public var transactionTimeout: Duration = .seconds(32)
+    /// Maximum time to wait for an incoming answer or a final response after provisional progress.
     public var inviteRingingTimeout: Duration = .seconds(180)
     public var codecs: [AudioCodec] = AudioCodec.preferred
     /// Setting one codec disables fallback. Use codecs for an ordered preference list.
@@ -116,6 +117,7 @@ public actor SIPClient {
     deinit {
         receiveTask?.cancel(); registrationContext.task?.cancel()
         for record in dialogs.records.values {
+            record.ringingDeadline?.cancel()
             record.answerTimer?.cancel()
             record.recoveryDeadline?.cancel()
             record.sessionSchedule?.cancel()
@@ -246,6 +248,11 @@ public actor SIPClient {
     func prune() {
         let now = ContinuousClock.now
         transactions.serverCache = transactions.serverCache.filter { $0.value.expires > now }
+        transactions.failedInvites = transactions.failedInvites.filter { $0.value.expires > now }
+        if transactions.failedInvites.count >= 256,
+           let oldest = transactions.failedInvites.min(by: { $0.value.expires < $1.value.expires })?.key {
+            transactions.failedInvites.removeValue(forKey: oldest)
+        }
         transactions.acknowledgements = transactions.acknowledgements.filter { $0.value.expires > now }
         if transactions.acknowledgements.count >= 1024, let oldest = transactions.acknowledgements.min(by: { $0.value.expires < $1.value.expires })?.key {
             transactions.acknowledgements.removeValue(forKey: oldest)
@@ -324,8 +331,23 @@ public actor SIPClient {
         if !current.isEmpty { result.append(current.trimmingCharacters(in: .whitespaces)) }
         return result
     }
+    // Quoted display names can themselves contain angle brackets and escaped quotes.
+    static func addressStart(in address: String) -> String.Index? {
+        var quoted = false, escaped = false
+        for index in address.indices {
+            let character = address[index]
+            if escaped { escaped = false; continue }
+            if quoted && character == "\\" { escaped = true; continue }
+            if character == "\"" { quoted.toggle() }
+            if !quoted && character == "<" { return index }
+        }
+        return nil
+    }
     static func addressURI(_ address: String) throws -> SIPURI {
-        if let start = address.firstIndex(of: "<"), let end = address[start...].firstIndex(of: ">") {
+        if let start = addressStart(in: address) {
+            guard let end = address[start...].firstIndex(of: ">") else {
+                throw SIPKitError.invalidMessage("Unterminated SIP address")
+            }
             return try SIPURI(String(address[address.index(after: start)..<end]))
         }
         return try SIPURI(address.trimmingCharacters(in: .whitespaces))

@@ -4,6 +4,7 @@ extension SIPClient {
     struct TransactionState {
         var pending: [String: Transaction] = [:]
         var pendingWrites: [UUID: PendingWrite] = [:]
+        var failedInvites: [String: (request: SIPMessage, generation: UUID, expires: ContinuousClock.Instant)] = [:]
         var serverCache: [String: CachedResponse] = [:]
         var acknowledgements: [AnswerKey: (ack: InviteACK, expires: ContinuousClock.Instant)] = [:]
     }
@@ -27,7 +28,8 @@ extension SIPClient {
     struct Transaction {
         let request: SIPMessage
         let continuation: CheckedContinuation<SIPMessage, Error>
-        var deadline: Task<Void, Never>
+        var deadline: Task<Void, Never>?
+        var deadlineID = UUID()
         let callID: UUID?
     }
     struct CachedResponse { let message: SIPMessage; let expires: ContinuousClock.Instant }
@@ -83,22 +85,44 @@ extension SIPClient {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                let deadline = Task { [weak self] in
-                    do { try await Task.sleep(for: timeout) } catch { return }
-                    await self?.complete(key, result: .failure(SIPKitError.timedOut))
-                }
-                transactions.pending[key] = Transaction(request: request, continuation: continuation, deadline: deadline, callID: callID)
+                transactions.pending[key] = Transaction(request: request, continuation: continuation, callID: callID)
+                setDeadline(for: key, after: timeout)
                 Task { [weak self] in await self?.writeTransaction(key, generation: generation) }
             }
         } onCancel: { [weak self] in Task { await self?.complete(key, result: .failure(CancellationError())) } }
     }
+    func setDeadline(for key: String, after delay: Duration) {
+        guard var transaction = transactions.pending[key] else { return }
+        transaction.deadline?.cancel()
+        let token = UUID()
+        transaction.deadlineID = token
+        transaction.deadline = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.expireTransaction(key, token: token)
+        }
+        transactions.pending[key] = transaction
+    }
+
+    private func expireTransaction(_ key: String, token: UUID) {
+        // A cancelled timer may already be waiting to enter this actor.
+        guard transactions.pending[key]?.deadlineID == token else { return }
+        complete(key, result: .failure(SIPKitError.timedOut))
+    }
+
     func complete(_ key: String, result: Result<SIPMessage, Error>) {
         guard let transaction = transactions.pending.removeValue(forKey: key) else { return }
+        // Keep the transaction branch for repeated non-2xx finals and late 487s after timeout.
+        if transport != nil, transaction.request.method == "INVITE",
+           !(200...299).contains((try? result.get().status) ?? 0) {
+            var request = transaction.request
+            request.body = Data()
+            transactions.failedInvites[key] = (request, connectionGeneration, .now + .seconds(64))
+        }
         if case .failure = result, transaction.request.method == "INVITE", let id = transaction.callID,
            let answer = AnswerKey(transaction.request), let dialog = dialogs.records[id] {
             transactions.acknowledgements[answer] = (.awaitingLateAnswer(call: id, target: dialog.target), .now + .seconds(64))
         }
-        transaction.deadline.cancel(); transaction.continuation.resume(with: result)
+        transaction.deadline?.cancel(); transaction.continuation.resume(with: result)
     }
     private func writeTransaction(_ key: String, generation: UUID) async {
         guard connectionGeneration == generation, let request = transactions.pending[key]?.request, let transport else { return }
@@ -113,7 +137,7 @@ extension SIPClient {
         prune()
         if let status = message.status {
             guard let key = Self.transactionKey(message) else { return }
-            if var transaction = transactions.pending[key] {
+            if let transaction = transactions.pending[key] {
                 let localTag = Self.parameter("tag", in: transaction.request["From"] ?? "")
                 guard Self.parameter("tag", in: message["From"] ?? "") == localTag else { return }
                 if let remoteTag = Self.parameter("tag", in: transaction.request["To"] ?? ""),
@@ -121,12 +145,7 @@ extension SIPClient {
                 if status < 200 {
                     if let id = transaction.callID, transaction.request.method == "INVITE" {
                         if dialogs.records[id]?.receivedProvisional == false, dialogs.records[id]?.established == false {
-                            transaction.deadline.cancel()
-                            transaction.deadline = Task { [weak self] in
-                                do { try await Task.sleep(for: self?.account.inviteRingingTimeout ?? .seconds(180)) } catch { return }
-                                await self?.complete(key, result: .failure(SIPKitError.timedOut))
-                            }
-                            transactions.pending[key] = transaction
+                            setDeadline(for: key, after: account.inviteRingingTimeout)
                         }
                         dialogs.records[id]?.call.lastStatus = status
                         dialogs.records[id]?.receivedProvisional = true
@@ -153,6 +172,12 @@ extension SIPClient {
                     }
                     complete(key, result: .success(message))
                 }
+            } else if status >= 300, let saved = transactions.failedInvites[key],
+                      saved.generation == generation,
+                      Self.parameter("tag", in: message["From"] ?? "") == Self.parameter("tag", in: saved.request["From"] ?? "") {
+                if let expected = Self.parameter("tag", in: saved.request["To"] ?? ""),
+                   Self.parameter("tag", in: message["To"] ?? "") != expected { return }
+                try? await sendFailureACK(request: saved.request, response: message)
             } else if (200...299).contains(status), message.cseq?.method == "INVITE", let answer = AnswerKey(message) {
                 if let saved = transactions.acknowledgements[answer], let transport {
                     switch saved.ack {
@@ -216,9 +241,12 @@ extension SIPClient {
                 guard let (id, record) = original, !record.call.outgoing else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
                 let pendingInvite = [.incoming, .ringing].contains(record.call.phase)
                 let elsewhere = message.values(for: "Reason").contains { Self.parameter("cause", in: $0) == "200" }
-                if pendingInvite { finish(id, reason: elsewhere ? .answeredElsewhere : .cancelled) }
-                _ = try? await respond(to: message, code: 200, reason: "OK", to: record.localHeader)
                 if pendingInvite {
+                    dialogs.records[id]?.call.lastStatus = 487
+                    finish(id, reason: elsewhere ? .answeredElsewhere : .cancelled)
+                }
+                _ = try? await respond(to: message, code: 200, reason: "OK", to: record.localHeader)
+                if pendingInvite, generation == connectionGeneration {
                     _ = try? await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
                 }
             case "BYE":
@@ -233,7 +261,9 @@ extension SIPClient {
             _ = try? await respond(to: message, code: 422, reason: "Session Interval Too Small",
                                   headers: [.init("Min-SE", String(minimum))])
         } catch {
-            if method != "ACK" { _ = try? await respond(to: message, code: 488, reason: "Not Acceptable Here") }
+            if method != "ACK", generation == connectionGeneration {
+                _ = try? await respond(to: message, code: 488, reason: "Not Acceptable Here")
+            }
         }
     }
 
@@ -268,9 +298,10 @@ extension SIPClient {
             try await respond(to: message, code: 400, reason: "Invalid Message Summary")
             return
         }
-        // respond caches the final response, so retransmissions do not invoke the handler again.
+        // Only cache a successful acknowledgement on the flow that received the notification.
+        let generation = connectionGeneration
         try await respond(to: message, code: 200, reason: "OK")
-        if !retired { handler(count) }
+        if !retired, generation == connectionGeneration { handler(count) }
     }
 
     private static func headerValue(_ name: String, in message: SIPMessage) -> String? {
@@ -320,7 +351,12 @@ extension SIPClient {
         guard let transport else { throw SIPKitError.transport("No active SIP transport") }
         let key = Self.transactionKey(request)
         let generation = connectionGeneration
-        if let key { transactions.serverCache[key] = CachedResponse(message: response, expires: .now + .seconds(64)) }
+        if let key {
+            // An unanswered INVITE may stay live beyond the normal transaction cache.
+            let lifetime = request.method == "INVITE" && code < 200
+                ? max(.seconds(64), account.inviteRingingTimeout) : .seconds(64)
+            transactions.serverCache[key] = CachedResponse(message: response, expires: .now + lifetime)
+        }
         do { try await sendWithDeadline(response, over: transport) }
         catch {
             let terminalDecision = request.method == "BYE" || request.method == "CANCEL" || (request.method == "INVITE" && code >= 300)

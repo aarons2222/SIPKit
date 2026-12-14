@@ -37,6 +37,7 @@ extension SIPClient {
         var awaitingACK: UInt32?
         var awaitingSDPAnswer = false
         var answerResponse: SIPMessage?
+        var ringingDeadline: Task<Void, Never>?
         var answerTimer: Task<Void, Never>?
         var endedAt: ContinuousClock.Instant?
         var established = false
@@ -51,6 +52,7 @@ extension SIPClient {
 
     /// Returns immediately; progress and terminal results arrive on events.
     public func dial(_ destination: SIPURI, offer: SessionDescription, id: UUID = UUID()) async throws -> UUID {
+        try Task.checkCancellation()
         try requireUsableClient()
         guard connectionInfo != nil else { throw SIPKitError.invalidState("Connect before dialling") }
         prune()
@@ -74,8 +76,13 @@ extension SIPClient {
     public func ring(_ id: UUID) async throws {
         guard var record = dialogs.records[id], !record.call.outgoing, record.call.phase == .incoming else { return }
         record.call.phase = .ringing; dialogs.records[id] = record
-        try await respond(to: record.invite, code: 180, reason: "Ringing", to: record.localHeader)
-        if let current = dialogs.records[id], current.endedAt == nil { emit(.callChanged(current.call)) }
+        do {
+            try await respond(to: record.invite, code: 180, reason: "Ringing", to: record.localHeader)
+        } catch {
+            if dialogs.records[id]?.call.phase == .ringing { dialogs.records[id]?.call.phase = .incoming }
+            throw error
+        }
+        if let current = dialogs.records[id], current.call.phase == .ringing { emit(.callChanged(current.call)) }
     }
     public func incomingOffer(_ id: UUID) throws -> SessionDescription {
         guard let record = dialogs.records[id], let offer = record.remoteSDP, !record.call.outgoing else { throw SIPKitError.invalidState("No incoming offer") }
@@ -90,6 +97,7 @@ extension SIPClient {
         let remote = record.remoteSDP
         let accepted = try remote.map { try AudioSDP.validateAnswer(description, to: $0, codecs: account.codecs) }
         if remote == nil { _ = try AudioSDP.parameters(in: description, codecs: account.codecs) }
+        record.ringingDeadline?.cancel(); record.ringingDeadline = nil
         record.localSDP = description; record.call.phase = .connecting; record.awaitingACK = record.invite.cseq?.number
         record.awaitingSDPAnswer = remote == nil
         record.call.lastStatus = 200
@@ -350,7 +358,7 @@ extension SIPClient {
         transactions.acknowledgements[key] = (.sent(ack), .now + .seconds(64))
         try await sendWithDeadline(ack, over: transport)
     }
-    private func sendFailureACK(request: SIPMessage, response: SIPMessage) async throws {
+    func sendFailureACK(request: SIPMessage, response: SIPMessage) async throws {
         guard case .request(_, let uri) = request.startLine, let sequence = request.cseq, let transport else { return }
         var ack = request; ack.startLine = .request(method: "ACK", uri: uri); ack.body = Data()
         ack["CSeq"] = "\(sequence.number) ACK"; ack["To"] = response["To"]; ack["Content-Type"] = nil
@@ -360,6 +368,11 @@ extension SIPClient {
         guard var record = dialogs.records[id], record.cancelRequested, !record.cancelSent,
               !record.established, case .request(_, let uri) = record.invite.startLine else { return }
         record.cancelSent = true; dialogs.records[id] = record
+        // The CANCEL response does not complete the INVITE. Bound the wait for its final
+        // response even if the registrar acknowledges CANCEL but never sends the 487.
+        if let key = Self.transactionKey(record.invite) {
+            setDeadline(for: key, after: min(account.transactionTimeout, account.inviteRingingTimeout))
+        }
         var request = record.invite; request.startLine = .request(method: "CANCEL", uri: uri)
         request["CSeq"] = "\(record.invite.cseq!.number) CANCEL"; request.body = Data(); request["Content-Type"] = nil
         _ = try? await transact(request)
@@ -373,12 +386,20 @@ extension SIPClient {
         guard let from = message["From"], Self.parameter("tag", in: from) != nil, let contact = message["Contact"] else {
             throw SIPKitError.invalidMessage("A From tag and Contact are required")
         }
+        var timeout = account.inviteRingingTimeout
+        if let expires = message["Expires"], let seconds = UInt32(expires) {
+            timeout = min(timeout, .seconds(seconds))
+        }
+        guard timeout > .zero else {
+            try await respond(to: message, code: 487, reason: "Request Terminated")
+            return
+        }
         let offer = try message.body.isEmpty ? nil : Self.sdp(in: message)
         if let offer { _ = try AudioSDP.parameters(in: offer, codecs: account.codecs) }
         let timer = try SessionTimer.accepting(message)
         let id = UUID(), local = message["To"]! + ";tag=" + UUID().uuidString
         var call = SIPCall(id: id, dialogID: message["Call-ID"]!, remoteURI: try Self.addressURI(from), outgoing: false, phase: .incoming)
-        if let start = from.firstIndex(of: "<") {
+        if let start = Self.addressStart(in: from) {
             let display = from[..<start].trimmingCharacters(in: .whitespaces)
             call.remoteDisplayName = display.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
         }
@@ -387,10 +408,25 @@ extension SIPClient {
             target: try Self.addressURI(contact), routes: routes, localCSeq: UInt32.random(in: 1...1_000_000),
             remoteCSeq: message.cseq!.number, remoteSDP: offer, proposedSessionTimer: timer,
             peerAllowsUpdate: SessionTimer.allowsUpdate(message))
+        let deadline = ContinuousClock.now + timeout
+        dialogs.records[id]?.ringingDeadline = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            await self?.expireIncomingInvite(id)
+        }
         do { try await respond(to: message, code: 100, reason: "Trying") }
         catch { finish(id, reason: .failure(String(describing: error))); throw error }
-        if let current = dialogs.records[id], current.endedAt == nil { emit(.callChanged(current.call)) }
+        if let current = dialogs.records[id], current.call.phase == .incoming { emit(.callChanged(current.call)) }
     }
+    private func expireIncomingInvite(_ id: UUID) async {
+        guard let record = dialogs.records[id], !record.call.outgoing,
+              [.incoming, .ringing].contains(record.call.phase) else { return }
+        // Detach this timer before finish() cancels the other dialog tasks.
+        dialogs.records[id]?.ringingDeadline = nil
+        dialogs.records[id]?.call.lastStatus = 487
+        finish(id, reason: .cancelled)
+        _ = try? await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
+    }
+
     func receiveAnswerACK(_ message: SIPMessage, id: UUID, sequence: UInt32) {
         guard var record = dialogs.records[id], record.endedAt == nil, record.awaitingACK == sequence else { return }
         record.answerTimer?.cancel(); record.answerTimer = nil; record.awaitingACK = nil
@@ -568,6 +604,7 @@ extension SIPClient {
     }
     func finish(_ id: UUID, reason: SIPCallEndReason) {
         guard var record = dialogs.records[id], record.endedAt == nil else { return }
+        record.ringingDeadline?.cancel(); record.ringingDeadline = nil
         record.answerTimer?.cancel(); record.answerTimer = nil; record.endedAt = .now
         record.recoveryDeadline?.cancel(); record.recoveryDeadline = nil
         record.sessionSchedule?.cancel(); record.sessionSchedule = nil

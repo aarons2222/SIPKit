@@ -218,11 +218,16 @@ public enum AudioSDP {
                     break
                 }
             }
-            let fmtp = item.values("fmtp").first { $0.split(separator: " ", maxSplits: 1).first == Substring(String(payload)) }
             var settings: [String: String] = [:]
-            for value in (fmtp?.split(separator: " ", maxSplits: 1).dropFirst().first ?? "").split(separator: ";") {
-                let parts = value.split(separator: "=", maxSplits: 1)
-                if parts.count == 2 { settings[parts[0].trimmingCharacters(in: .whitespaces)] = parts[1].trimmingCharacters(in: .whitespaces) }
+            for fmtp in item.values("fmtp") where codec == .opus {
+                let fields = fmtp.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard fields.count == 2, fields[0] == Substring(String(payload)) else { continue }
+                for value in fields[1].split(separator: ";") {
+                    let parts = value.split(separator: "=", maxSplits: 1)
+                    guard parts.count == 2 else { continue }
+                    let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+                    settings[key] = parts[1].trimmingCharacters(in: .whitespaces)
+                }
             }
             let bitrate = settings["maxaveragebitrate"].flatMap(Int.init)
             if let bitrate, !(6_000...510_000).contains(bitrate) { throw SIPKitError.invalidSDP("Invalid Opus maximum bitrate") }

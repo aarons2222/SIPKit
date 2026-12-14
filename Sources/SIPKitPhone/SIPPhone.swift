@@ -43,6 +43,7 @@ public final class SIPPhone {
     public init(account: SIPPhoneAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
         client = SIPClient(account: account, transportFactory: transportFactory)
         (events, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(256))
+        audio.onAudioError = { [weak self] error in self?.onAudioError?(error) }
         observer = Task { [weak self, client] in
             for await event in client.events {
                 guard !Task.isCancelled, let self else { return }
@@ -70,13 +71,16 @@ public final class SIPPhone {
     /// Places a call and returns its stable handle. Ringing/answer/end arrive on events.
     @discardableResult public func call(_ destination: String, id: UUID = UUID()) async throws -> UUID {
         guard !callSetupActive, !focusChanging else { throw SIPKitError.invalidState("Another call operation is in progress") }
-        callSetupActive = true; defer { callSetupActive = false }
+        try Task.checkCancellation()
+        callSetupActive = true; defer { finishCallSetup() }
         guard media[id] == nil else { throw SIPKitError.invalidState("Call handle is already in use") }
         try await register(forceRefresh: false)
+        try Task.checkCancellation()
         guard await client.calls.count < 2 else { throw SIPKitError.invalidState("Call limit reached") }
         let uri = try SIPURI(destination), previous = focusedCallID
         let heldPrevious = try await holdPrevious(except: id)
         do {
+            try Task.checkCancellation()
             let session = try RTPAudioSession(ipv6: true); media[id] = session
             let offer = try await client.audioOffer(port: session.localPort)
             focusedCallID = id
@@ -86,9 +90,8 @@ public final class SIPPhone {
         } catch {
             if pendingFocusRestore?.attempt == id { pendingFocusRestore = nil }
             if let session = media.removeValue(forKey: id) { await session.stop() }
-            focusedCallID = previous
-            if heldPrevious, let previous { try? await client.setHeld(false, callID: previous) }
-            refreshAudio(); throw error
+            await restoreAfterSetupFailure(previous, held: heldPrevious)
+            throw error
         }
     }
     public func ring(_ id: UUID) async throws { try await client.ring(id) }
@@ -105,7 +108,7 @@ public final class SIPPhone {
     }
     private func performAnswer(_ id: UUID) async throws {
         guard !callSetupActive, !focusChanging else { throw SIPKitError.invalidState("Another call operation is in progress") }
-        callSetupActive = true; defer { callSetupActive = false }
+        callSetupActive = true; defer { finishCallSetup() }
         let previous = focusedCallID, heldPrevious = try await holdPrevious(except: id)
         do {
             let session = try media[id] ?? RTPAudioSession(ipv6: true); media[id] = session
@@ -115,10 +118,9 @@ public final class SIPPhone {
             try await client.answer(id, description: answer)
         } catch {
             if pendingFocusRestore?.attempt == id { pendingFocusRestore = nil }
-            focusedCallID = previous
-            if heldPrevious, let previous { try? await client.setHeld(false, callID: previous) }
             if let session = media.removeValue(forKey: id) { await session.stop() }
-            refreshAudio(); throw error
+            await restoreAfterSetupFailure(previous, held: heldPrevious)
+            throw error
         }
     }
     public func reject(_ id: UUID, status: Int = 486) async throws { try await client.reject(id, status: status) }
@@ -229,7 +231,8 @@ public final class SIPPhone {
 
     private func recoverCalls() async throws {
         try Task.checkCancellation()
-        try await client.reconnect()
+        // A route notification can race with a push-triggered INVITE on a usable flow.
+        try await client.reconnect(preservingIncomingCalls: true)
         guard let connection = await client.localConnection else { throw SIPKitError.transport("No recovered TLS endpoint") }
         var firstError: Error?
         for call in await client.calls where call.phase == .recovering {
@@ -262,6 +265,28 @@ public final class SIPPhone {
             refreshAudio(); throw error
         }
     }
+    private func finishCallSetup() {
+        callSetupActive = false
+        restoreFocusIfIdle()
+    }
+
+    private func restoreFocusIfIdle() {
+        guard !callSetupActive, focusedCallID == nil, let pending = pendingFocusRestore else { return }
+        Task { [weak self] in
+            guard let self, !self.callSetupActive, self.focusedCallID == nil,
+                  self.pendingFocusRestore?.attempt == pending.attempt else { return }
+            self.pendingFocusRestore = nil
+            try? await self.focusCall(pending.previous)
+        }
+    }
+
+    private func restoreAfterSetupFailure(_ previous: UUID?, held: Bool) async {
+        if held, let previous { try? await client.setHeld(false, callID: previous) }
+        calls = await client.calls
+        focusedCallID = calls.first(where: { $0.id == previous })?.id
+        refreshAudio()
+    }
+
     private func holdPrevious(except id: UUID) async throws -> Bool {
         guard let previous = focusedCallID, previous != id,
               let call = await client.calls.first(where: { $0.id == previous }), call.phase == .active, !call.localHeld else { return false }
@@ -283,13 +308,9 @@ public final class SIPPhone {
                 if focusedCallID == call.id { focusedCallID = nil }
                 refreshAudio()
                 if let session = media.removeValue(forKey: call.id) { await session.stop() }
-                if let restore {
-                    Task { [weak self] in
-                        guard let self, self.focusedCallID == nil, self.pendingFocusRestore?.attempt == call.id else { return }
-                        self.pendingFocusRestore = nil
-                        try? await self.focusCall(restore)
-                    }
-                }
+                // An immediate failure can arrive before dial() or answer() returns.
+                // Let the setup defer retry restoration once it releases the focus guard.
+                if restore != nil { restoreFocusIfIdle() }
             } else {
                 refreshAudio()
             }
