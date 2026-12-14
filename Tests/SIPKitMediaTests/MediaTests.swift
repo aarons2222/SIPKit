@@ -450,3 +450,20 @@ func variablePacketDurationsDeliverTwentyMillisecondPlaybackFrames(_ codec: Audi
     #expect(counts.count >= 6)
     #expect(counts.allSatisfy { $0 == 960 })
 }
+
+@Test(arguments: [UInt32(8_000), 48_000])
+func variableDurationLossConcealsOnlyTheMissingSamples(clock: UInt32) {
+    var buffer = RTPJitterBuffer(prefetchPackets: 1, clockRate: clock)
+    let frame = clock / 50
+    let first = RTPPacket(payloadType: 0, sequenceNumber: 1, timestamp: .max - frame, ssrc: 1, payload: Data([1]))
+    var third = first
+    third.sequenceNumber = 3
+    third.timestamp &+= frame + frame / 2
+    buffer.insert(first)
+    buffer.insert(third)
+    #expect(buffer.pop() == .packet(first))
+    #expect(buffer.pop() == .lost)
+    #expect(buffer.lastFrameSamples == Int(frame / 2))
+    #expect(buffer.pop() == .packet(third))
+    #expect(buffer.lastFrameSamples == Int(frame))
+}

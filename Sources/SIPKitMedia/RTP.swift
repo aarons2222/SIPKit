@@ -138,7 +138,14 @@ public struct RTPJitterBuffer: Sendable {
             let next = expected &+ UInt32(lastFrameSamples)
             // A changed packet duration can put the next received frame inside this gap.
             let closest = packets.keys.min { ($0 &- expected) < ($1 &- expected) }
-            self.expected = closest.flatMap { ($0 &- expected) < UInt32(lastFrameSamples) ? $0 : nil } ?? next
+            if let closest, (closest &- expected) < UInt32(lastFrameSamples) {
+                // Conceal the missing span only. Synthesizing a full previous packet
+                // here would add playout latency on every shorter gap.
+                lastFrameSamples = Int(closest &- expected)
+                self.expected = closest
+            } else {
+                self.expected = next
+            }
         }
         return .lost
     }

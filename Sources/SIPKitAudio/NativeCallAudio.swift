@@ -8,8 +8,9 @@ public enum CallAudioError: Error { case invalidFormat; case converterUnavailabl
 /// CallKit owns activation. Call prepare() first and start() only after didActivate.
 @MainActor
 public final class NativeCallAudio {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    // Registration, signalling, and a no-op stop must not instantiate system audio units.
+    private lazy var engine = AVAudioEngine()
+    private lazy var player = AVAudioPlayerNode()
     private var capture: CaptureProcessor?
     private var sendTask: Task<Void, Never>?
     private var playbackTask: Task<Void, Never>?
@@ -25,9 +26,14 @@ public final class NativeCallAudio {
     private var lastRouteIdentity: String?
     #endif
     private static let logger = Logger(subsystem: "SIPKit", category: "Audio")
+    /// Asynchronous send failures and route changes that exhaust automatic retries.
+    public var onAudioError: ((Error) -> Void)?
     public var running: Bool { hasStarted && engine.isRunning }
 
-    public init() {
+    public init() {}
+
+    private func configureEngineIfNeeded() {
+        guard configurationObservation.token == nil else { return }
         engine.attach(player)
         configurationObservation.token = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main,
@@ -66,6 +72,7 @@ public final class NativeCallAudio {
         }
     }
     private func startAudio(session: RTPAudioSession) throws {
+        configureEngineIfNeeded()
         stopAudio()
         let generation = UUID(); self.generation = generation
         do {
@@ -93,7 +100,10 @@ public final class NativeCallAudio {
                         // UDP errors during a route change must not permanently silence
                         // an otherwise live call. Signalling owns connection recovery.
                         if error is POSIXError, !Task.isCancelled, self.generation == generation { continue }
-                        if self.generation == generation { self.stop() }
+                        if self.generation == generation, !Task.isCancelled {
+                            self.stop()
+                            self.onAudioError?(error)
+                        }
                         break
                     }
                 }
@@ -118,12 +128,13 @@ public final class NativeCallAudio {
     private func stopAudio() {
         hasStarted = false
         generation = UUID(); sendTask?.cancel(); sendTask = nil; playbackTask?.cancel(); playbackTask = nil
+        guard configurationObservation.token != nil else { return }
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         capture?.finish(); capture = nil; player.stop(); engine.stop(); queuedPlayback = 0
     }
     private func scheduleRestart(reason: String) {
         guard requestedSession != nil else { return }
-        restartScheduler.schedule { [weak self] in
+        restartScheduler.schedule(onExhausted: { [weak self] error in self?.onAudioError?(error) }) { [weak self] in
             guard let self, let session = self.requestedSession else { return }
             do {
                 try self.startAudio(session: session)
@@ -231,6 +242,7 @@ final class CaptureProcessor: @unchecked Sendable {
         (frames, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(8))
     }
     func submit(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0 else { return }
         let muted = muteState.isMuted
         guard slots.wait(timeout: .now()) == .success else { return }
         guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }

@@ -89,3 +89,17 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     #expect(uri.user == "1234;phone-context=example.org")
     #expect(uri.host == "pbx.example.org" && uri.port == 5061)
 }
+
+@Test func quotedDisplayNameDoesNotChangeTheTargetURI() throws {
+    let address = #""Alex \"On Call\" <Support>" <sip:100@example.com>;tag=abc"#
+    #expect(try SIPClient.addressURI(address).rawValue == "sip:100@example.com")
+    #expect(throws: SIPKitError.self) { try SIPClient.addressURI("Alex <sip:100@example.com") }
+}
+
+@Test func opusParametersAllowTabsAndMixedCase() throws {
+    var offer = try OpusSDP.offer(address: "192.0.2.10", port: 40000)
+    offer.media[0].attributes.removeAll { $0.hasPrefix("fmtp:111") }
+    offer.media[0].attributes.append("fmtp:111\tMaxAverageBitrate=12000; UseInBandFEC=1")
+    let parameters = try OpusSDP.parameters(in: offer)
+    #expect(parameters.maximumAverageBitrate == 12_000 && parameters.inBandFEC)
+}

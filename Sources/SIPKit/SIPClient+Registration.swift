@@ -385,6 +385,16 @@ extension SIPClient {
             return (uri.host == binding.host && uri.port == binding.port)
                 || (uri.host == observed?.address && uri.port == observed?.port)
         }
+        if requested == 0 {
+            // A binding still listed without a lifetime is ambiguous, not a confirmed removal.
+            guard own.allSatisfy({ value in
+                let expiry = Self.parameter("expires", in: value) ?? response["Expires"]
+                return expiry.flatMap(UInt32.init) == 0
+            }) else {
+                throw UnconfirmedRegistration(description: "The registrar still reports the removed SIP binding")
+            }
+            return 0
+        }
         guard !own.isEmpty else {
             throw UnconfirmedRegistration(description: "The registrar did not confirm this SIP registration binding")
         }
@@ -459,10 +469,10 @@ extension SIPClient {
             }
 
             let outbound = current.flow != nil && response.values(for: "Require").flatMap(Self.headerList).contains { $0.lowercased() == "outbound" }
-            if desired == 0, update.removes.contains(where: {
-                ((try? registrationExpiry(response, for: $0, requested: 0, outbound: outbound)) ?? 0) > 0
-            }) {
-                throw UnconfirmedRegistration(description: "The registrar still reports the removed SIP binding")
+            if desired == 0 {
+                for removed in update.removes {
+                    _ = try registrationExpiry(response, for: removed, requested: 0, outbound: outbound)
+                }
             }
             let negotiated = desired == 0 ? 0 : try registrationExpiry(response, for: current, requested: desired, outbound: outbound)
             let more = registrationContext.contacts.accepted(update, expires: negotiated, outbound: outbound)

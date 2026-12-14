@@ -88,8 +88,8 @@ enum SIPKitProbe {
         let client = try SIPClient(account: configuredAccount(file: file))
         let mediaAddress = file?.mediaAddress ?? ProcessInfo.processInfo.environment["SIPKIT_MEDIA_ADDRESS"]
         let media = try RTPAudioSession(ipv6: true)
-        var sender: Task<Void, Never>?
-        var timer: Task<Void, Never>?
+        var sender: Task<Void, Error>?
+        var timer: Task<Void, Error>?
         var callFailure: SIPKitError?
         do {
             try await client.register()
@@ -105,8 +105,13 @@ enum SIPKitProbe {
                         var offset: Double = 0
                         while !Task.isCancelled {
                             let samples = (0..<960).map { Float(sin((offset + Double($0)) * 2 * .pi * 440 / 48_000) * 0.1) }
-                            do { try await media.send(samples: samples); try await Task.sleep(for: .milliseconds(20)) }
-                            catch { return }
+                            do { try await media.send(samples: samples) }
+                            catch {
+                                guard !Task.isCancelled else { return }
+                                try? await client.hangUp(id)
+                                throw error
+                            }
+                            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
                             offset += 960
                         }
                     } }
@@ -115,7 +120,7 @@ enum SIPKitProbe {
                     if call.phase == .active, timer == nil {
                         timer = Task {
                             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-                            try? await client.hangUp(id)
+                            try await client.hangUp(id)
                         }
                     }
                     if [.ended, .failed].contains(call.phase) {
@@ -129,8 +134,15 @@ enum SIPKitProbe {
                 default: break
                 }
             }
-            timer?.cancel(); sender?.cancel(); await media.stop()
+            // A local terminal event precedes the BYE response. Keep TLS open until
+            // the transaction completes and propagate sender or hang-up failures.
+            timer?.cancel(); sender?.cancel()
+            let hangupResult = await timer?.result
+            let sendResult = await sender?.result
+            await media.stop()
             try await client.unregister(); await client.disconnect()
+            try sendResult?.get()
+            try hangupResult?.get()
             if let callFailure { throw callFailure }
         } catch { timer?.cancel(); sender?.cancel(); await media.stop(); await client.disconnect(); throw error }
     }

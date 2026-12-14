@@ -319,9 +319,9 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         await client.disconnect()
     }
 
-    enum HandoffResponse: Sendable { case confirmed, missing, retainsBinding }
+    enum HandoffResponse: Sendable { case confirmed, missing, retainsBinding, retainsBindingWithoutExpiry }
 
-    @Test(arguments: [HandoffResponse.confirmed, .missing, .retainsBinding])
+    @Test(arguments: [HandoffResponse.confirmed, .missing, .retainsBinding, .retainsBindingWithoutExpiry])
     func aPooledAccountHandoffReusesOnlyAConfirmedConnection(_ response: HandoffResponse) async throws {
         let confirmRemoval = response == .confirmed
         let first = FlowPeer(), replacement = FlowPeer(port: 52001)
@@ -357,9 +357,10 @@ private func mapped(_ request: SIPMessage, status: Int = 200, extra: [SIPHeader]
         case .missing:
             await #expect(throws: SIPKitError.timedOut) { try await retirement.value }
             #expect(await first.wire.closed)
-        case .retainsBinding:
+        case .retainsBinding, .retainsBindingWithoutExpiry:
             let contact = try #require(binding["Contact"])
-            await first.wire.inject(reply(remove, extra: [.init("Contact", contact + ";expires=180")]))
+            let expiry = response == .retainsBinding ? ";expires=180" : ""
+            await first.wire.inject(reply(remove, extra: [.init("Contact", contact + expiry)]))
             await #expect(throws: (any Error).self) { try await retirement.value }
             #expect(await first.wire.closed)
         }
@@ -744,4 +745,30 @@ private final class FlowSequence: @unchecked Sendable {
     private var peers: [FlowPeer]
     init(_ peers: [FlowPeer]) { self.peers = peers }
     func next() -> FlowPeer { lock.withLock { peers.removeFirst() } }
+}
+
+@Test(.timeLimit(.minutes(1))) func delayedInvitesAfterMultipleHandoffsStayWithTheirAccount() async throws {
+    let peer = FlowPeer(), discarded = InviteDiscardCounter()
+    let pool = SIPTLSConnectionPool(onDiscardedPreviousAccountInvite: { discarded.increment() }) { _ in peer }
+    for user in ["270", "271"] {
+        let lease = pool.transport(for: try flowAccount(user))
+        let handoff = try #require(lease as? any SIPHandoffTransport)
+        _ = try await lease.connect()
+        await handoff.retainForAccountSwitch()
+        await lease.close()
+    }
+    let current = pool.transport(for: try flowAccount("272"))
+    _ = try await current.connect()
+    var messages = current.messages.makeAsyncIterator()
+    func invite(_ user: String) throws -> SIPMessage {
+        SIPMessage(.request(method: "INVITE", uri: try SIPURI("sip:\(user)@example.test")),
+                   headers: [.init("To", "<sip:\(user)@example.test>")])
+    }
+    await peer.wire.inject(try invite("270"))
+    await peer.wire.inject(try invite("271"))
+    let intended = try invite("272")
+    await peer.wire.inject(intended)
+    #expect(try await messages.next() == intended)
+    #expect(discarded.count == 2)
+    await current.close()
 }

@@ -11,6 +11,10 @@ public final class CallKitAudioController {
     private let audio = NativeCallAudio()
     private var focusedSession: RTPAudioSession?
     public private(set) var isActive = false
+    public var onAudioError: ((Error) -> Void)? {
+        get { audio.onAudioError }
+        set { audio.onAudioError = newValue }
+    }
     public init() {}
     public func prepare() throws { try audio.prepare() }
     public func didActivate(_ session: AVAudioSession) throws {

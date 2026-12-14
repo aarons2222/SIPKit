@@ -50,16 +50,18 @@ import Testing
         let scheduler = AudioRestartScheduler(delays: [.milliseconds(1), .milliseconds(1), .milliseconds(1)])
         let (completed, continuation) = AsyncStream<Bool>.makeStream()
         var attempts = 0
-        scheduler.schedule {
+        var notifications = 0
+        scheduler.schedule(onExhausted: { error in
+            notifications += 1
+            continuation.yield(error is Failure)
+            continuation.finish()
+        }) {
             attempts += 1
-            if attempts == 3 {
-                continuation.yield(true)
-                continuation.finish()
-            }
             throw Failure.unavailable
         }
         #expect(await completed.first(where: { @Sendable _ in true }) == true)
         try await Task.sleep(for: .milliseconds(20))
         #expect(attempts == 3)
+        #expect(notifications == 1)
     }
 }

@@ -11,12 +11,13 @@ final class AudioRestartScheduler {
         self.delays = delays
     }
 
-    func schedule(_ restart: @escaping @MainActor @Sendable () throws -> Void) {
+    func schedule(onExhausted: @escaping @MainActor @Sendable (Error) -> Void = { _ in },
+                  _ restart: @escaping @MainActor @Sendable () throws -> Void) {
         cancel()
         let expectedGeneration = generation
         let delays = self.delays
         task = Task { @MainActor [weak self] in
-            for delay in delays {
+            for (index, delay) in delays.enumerated() {
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard !Task.isCancelled, self?.generation == expectedGeneration else { return }
                 do {
@@ -25,6 +26,11 @@ final class AudioRestartScheduler {
                     return
                 } catch {
                     // A route can briefly have no usable input during a change.
+                    if index == delays.count - 1, !Task.isCancelled, self?.generation == expectedGeneration {
+                        self?.finish(expectedGeneration)
+                        onExhausted(error)
+                        return
+                    }
                 }
             }
             self?.finish(expectedGeneration)

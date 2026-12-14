@@ -11,7 +11,10 @@ private actor PhoneTransport: SIPTransport {
     init() { (messages, incoming) = AsyncThrowingStream.makeStream() }
     func connect() -> SIPConnectionInfo { .init(localAddress: "127.0.0.1", localPort: 50610) }
     func send(_ message: SIPMessage) { sent.append(message) }
-    func close() { incoming.finish() }
+    var sentCount: Int { sent.count }
+    private(set) var closed = false
+    func close() { closed = true; incoming.finish() }
+    func inject(_ message: SIPMessage) { incoming.yield(message) }
     func reply(to request: SIPMessage, status: Int = 200, body: Data = Data()) {
         var response = SIPMessage(.response(status: status, reason: "Test"), headers: request.headers.filter {
             ["via", "from", "to", "call-id", "cseq"].contains($0.name.lowercased())
@@ -173,4 +176,49 @@ func aRejectedSecondCallRestoresTheCallSIPPhoneAutomaticallyHeld() async throws 
     #expect(phone.focusedCallID == firstID)
     #expect(phone.calls.count == 1 && phone.calls.first?.localHeld == false)
     await phone.disconnect(); await remote.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func recoveryPreservesARingingCallWithoutStartingAudio() async throws {
+    let transport = PhoneTransport()
+    let account = try SIPPhoneAccount(username: "test", password: "test", domain: "example.com")
+    let phone = SIPPhone(account: account, transportFactory: { transport })
+    var events = phone.events.makeAsyncIterator()
+    let registration = Task { try await phone.register() }
+    await transport.reply(to: try await transport.next(0))
+    try await registration.value
+    let invite = try SIPMessage(.request(method: "INVITE", uri: SIPURI("sip:test@example.com")), headers: [
+        .init("Via", "SIP/2.0/TLS 192.0.2.20:5061;branch=z9hG4bK-1"),
+        .init("From", "<sip:peer@example.com>;tag=123"), .init("To", "<sip:test@example.com>"),
+        .init("Call-ID", "ringing@example.com"), .init("CSeq", "1 INVITE"),
+        .init("Contact", "<sip:peer@192.0.2.20:5061;transport=tls>")
+    ])
+    await transport.inject(invite)
+    while let event = await events.next() {
+        if case .callChanged(let call) = event, call.phase == .incoming { break }
+    }
+    let call = try #require(phone.calls.first)
+    try await phone.ring(call.id)
+    try await phone.recoverConnection()
+    #expect(await !transport.closed)
+    #expect(phone.calls.first?.id == call.id)
+    try await phone.reject(call.id)
+    #expect(try await transport.next(3).status == 486)
+    await phone.disconnect()
+    #expect(await transport.closed)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func cancelledDialDuringRegistrationNeverStartsMediaOrSendsInvite() async throws {
+    let transport = PhoneTransport()
+    let account = try SIPPhoneAccount(username: "test", password: "test", domain: "example.com")
+    let phone = SIPPhone(account: account, transportFactory: { transport })
+    let dial = Task { try await phone.call("sip:peer@example.com") }
+    let registration = try await transport.next(0)
+    dial.cancel()
+    await transport.reply(to: registration)
+    await #expect(throws: CancellationError.self) { try await dial.value }
+    #expect(await transport.sentCount == 1)
+    #expect(phone.focusedCallID == nil && phone.calls.isEmpty)
+    await phone.disconnect()
 }
