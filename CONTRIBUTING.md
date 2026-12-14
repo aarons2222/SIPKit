@@ -17,19 +17,48 @@ The offline tests exercise SIP transactions, codec negotiation, audio callbacks 
 
 ## Test with a PBX and iPhone
 
-Copy the [example configuration](Examples/pbx.example.json) to a private local file. Use a designated test account and destination. The probe’s call command places a real call and sends a quiet 440 Hz tone. The optional duration is 1–60 seconds of connected time.
+From the package root, copy the [example configuration](Examples/pbx.example.json) to an ignored local file. The command leaves an existing file intact.
 
 ```sh
-export SIPKIT_CONFIG='/absolute/path/test-account.local.json'
+cp -n Examples/pbx.example.json test-account.local.json
+chmod 600 test-account.local.json
+export SIPKIT_CONFIG="$PWD/test-account.local.json"
+```
+
+Edit the local copy with a designated test extension, password and SIP domain. Keep this file out of version control.
+
+| JSON field | When to change it |
+| --- | --- |
+| `host` | Set this if the TLS server differs from the SIP domain. By default SIPKit connects to the domain on port 5061. |
+| `mediaAddress` | By default the probe advertises the local address of the signalling connection. Override it only if the PBX can reach the probe’s RTP and RTCP ports at another address. |
+| `codecs` | List unique codecs in order of preference. To require one codec, replace the entire `codecs` entry with `"codec": "pcma"`. |
+
+To test TLS and authentication, register and immediately unregister the test extension.
+
+```sh
 swift run sipkit-probe register
+```
+
+The following command **places a real call**. Replace the URI with your test destination. The probe sends a quiet 440 Hz tone for 10 seconds after answer, then hangs up. The optional duration accepts 1–60 seconds. This check does not use the microphone.
+
+```sh
 swift run sipkit-probe call 'sip:test-destination@pbx.example.com' 10
 ```
 
-Use `"codec": "pcma"` for a single codec or `"codecs": ["opus", "pcma", "pcmu"]` for an ordered list. The example shows the account fields. Alternatively, set `SIPKIT_USER`, `SIPKIT_PASSWORD` and `SIPKIT_DOMAIN`. Optional variables are `SIPKIT_HOST`, `SIPKIT_PORT`, `SIPKIT_MEDIA_ADDRESS` and `SIPKIT_CODEC`.
+To use environment variables instead of a file, unset `SIPKIT_CONFIG` and set `SIPKIT_USER`, `SIPKIT_PASSWORD` and `SIPKIT_DOMAIN`. Optional variables are `SIPKIT_HOST`, `SIPKIT_PORT`, `SIPKIT_MEDIA_ADDRESS` and `SIPKIT_CODEC`.
 
 To inspect a signed-in extension while the iPhone is using the PBX, run `swift run sipkit-probe bindings` with that account's local configuration. This command sends an authenticated REGISTER without a Contact header. It reports the count and remaining lifetime of bindings the registrar returns. It leaves existing bindings unchanged and never prints Contact addresses or credentials.
 
-On a physical iPhone, place and answer calls with each enabled codec. Check two-way audio, mute, hold, keypad tones, Bluetooth routes and switching between two calls. Exercise locked-device incoming calls, answering elsewhere, Wi-Fi to cellular handover, and registration after a long idle interval and sign-out. Record the device, OS, package revision, PBX and results.
+### Device checks
+
+On a physical iPhone, record the device, OS, package revision, PBX and results for each check.
+
+- Place and answer calls with each enabled codec. Verify two-way audio, mute, hold, keypad tones and Bluetooth route changes.
+- Switch between two calls. Decline the second call and check that audio returns to the first.
+- With two accounts registered, select A for outgoing calls and call B from another device. Repeat with the iPhone locked. Verify the account shown by CallKit and check for duplicate reports.
+- Answer on another device and confirm the iPhone stops ringing. Repeat after a long idle interval.
+- Move an active call from Wi-Fi to cellular and check audio in both directions after recovery.
+- Sign out and check that the test binding is removed. A later network change should leave the account signed out.
 
 ## Rebuild the bundled codec
 
