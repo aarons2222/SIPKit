@@ -37,7 +37,7 @@ func observe(_ phone: SIPPhone) -> Task<Void, Never> {
 
 ### iOS audio and system calls
 
-Request microphone permission and call `prepareAudio()` before starting or answering. Forward both callbacks from your existing `CXProviderDelegate`. This example assumes the delegate has a main-actor-owned `phone` property. Integrate the methods into that delegate and keep its existing call handling.
+Request microphone permission and call `prepareAudio()` before starting or answering. Forward both callbacks from your existing `CXProviderDelegate`. This example assumes the delegate is a main-actor class with a `phone` property. Import `CallKit` and `AVFAudio` in the delegate file.
 
 ```swift
 nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
@@ -56,6 +56,10 @@ For a push-first incoming call, promptly report the push to CallKit and keep its
 
 Keep one consumer for the event stream and distribute updates to your views from that consumer. If the consumer falls behind far enough to overflow the stream, the endpoint disconnects. After the stream ends, create a new endpoint before registering again.
 
+### macOS audio
+
+On macOS the app controls audio activation. Request microphone access, call `try phone.prepareAudio()` before placing or answering a call, then call `try phone.audioDidActivate()` when you want audio to start. SIPPhone starts capture and playback when the focused call has media. Use `phone.audioDidDeactivate()` to stop audio.
+
 ### Call controls and shutdown
 
 Use `setMuted(_:callID:)`, `setHeld(_:callID:)` and `sendDTMF(_:callID:)` for the corresponding CallKit actions. SIPPhone sends overlapping keypad requests in the order it receives them. Await the whole sequence when using PBX transfer codes.
@@ -70,13 +74,17 @@ Use the SIPKit product directly for `SIPClient`, SIP messages and SDP. SIPKitMed
 
 For sign-out, call `try await client.retire()`. SIPKit unregisters the idle account, closes its connection and finishes its event stream. If unregistration fails, retirement closes the connection and reports the error.
 
-To receive incoming SIP calls on several signed-in accounts at once, retain one endpoint and a separate live transport per account. Changing the selected account in the UI should only change the default for outgoing calls. The app still needs its own push delivery and account selection logic for suspended devices.
+### Multiple accounts
+
+To receive incoming SIP calls on several signed-in accounts at once, retain one endpoint and a separate live transport per account. Changing the selected account in the UI should only change the default for outgoing calls. Route each event and action to the phone that owns the call, even if the selection changes. The app still needs its own push delivery and account selection logic for suspended devices.
 
 A connection pool has a single current owner. Retiring an account removes its registration and makes that client unusable. For a coordinator that switches between idle accounts, retain one `SIPTLSConnectionPool` and pass `{ pool.transport(for: account) }` as each client's transport factory. Await `retireForAccountSwitch()` before registering the next client. A successful removal lets the next client reuse TLS with the same registrar. A failed removal closes the connection so the next client can open a fresh one. The callback overload allows a different account to register before the prior removal is confirmed. Always check the final result. On a dedicated non-pooled transport the fast handoff sends a single best-effort removal. Use `retire()` when confirmation is required.
 
 Calling `register()` explicitly asks the registrar to renew the account. The built-in TLS transport shares an installation identifier across launches and assigns independent flow IDs when two clients overlap for the same account. An app that already owns a stable SIP instance UUID can supply it through `SIPAccount.registrationInstanceID`. Keep each account’s PushKit token registration and incoming-call preference in your app’s sign-in and update flow.
 
-For custom call management, keep one `AudioMuteState` per call and pass it to each `RTPAudioSession` created for that call. Call `setMuted(_:)` on that shared state when the user changes mute; a replacement media session then starts with the same setting. `SIPPhone` manages this automatically. If you implement your own microphone capture, discard or silence samples captured while muted before buffering them, so they cannot be sent after unmuting.
+### Custom mute handling
+
+For custom call management, keep one `AudioMuteState` per call and pass it to each `RTPAudioSession` created for that call. Call `setMuted(_:)` on that shared state when the user changes mute. A replacement media session then starts with the same setting. `SIPPhone` manages this automatically. If you implement your own microphone capture, discard or silence samples captured while muted before buffering them, so they cannot be sent after unmuting.
 
 ### PBX compatibility and recovery
 
