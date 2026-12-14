@@ -105,6 +105,26 @@ private func client(for peer: TestTransport, recorder: MessageWaitingRecorder? =
         #expect(recorder.counts.isEmpty)
     }
 
+    @Test func signingOutSuppressesPendingAndLateVoicemailUpdates() async throws {
+        let peer = TestTransport(), recorder = MessageWaitingRecorder()
+        let client = try client(for: peer, recorder: recorder)
+        let registration = Task { try await client.register() }
+        await peer.inject(reply(try await peer.next(0)))
+        try await registration.value
+        await peer.pauseNextResponse(200)
+        await peer.inject(try notification())
+        #expect(try await peer.next(1).status == 200)
+        let removal = Task { try await client.unregister() }
+        let request = try await peer.next(2)
+        await peer.resumeSend()
+        await peer.inject(reply(request))
+        try await removal.value
+        await peer.inject(try notification())
+        #expect(try await peer.next(3).status == 481)
+        #expect(recorder.counts.isEmpty)
+        await client.disconnect()
+    }
+
     @Test func applicationsWithoutAMessageWaitingHandlerDoNotAcceptNotifications() async throws {
         let peer = TestTransport(), client = try client(for: peer)
         try await client.connect()
