@@ -16,6 +16,9 @@
 
 ### Fixed
 
+- A missing ACK after an incoming call was answered could cancel the BYE before it reached the peer. Ended calls no longer return a stale incoming offer.
+- When a ringing response fails to send, a duplicate INVITE now receives the previous provisional response. A conflicting hold or resume request now reports that negotiation is in progress.
+- Late incoming calls and voicemail notifications no longer reach an account during or after registration removal. A failed removal reports the failure and can be retried.
 - Delayed INVITEs for earlier accounts could reach the current account after several rapid switches on a reused TLS connection.
 - A registrar response that still listed a binding without an expiry could incorrectly confirm its removal.
 - A cancelled outgoing call could occupy a call slot until the ringing timeout. Late and repeated failure responses now receive an ACK.
