@@ -45,6 +45,6 @@ Signalling uses SIP over TLS, normally on port 5061. Audio uses unencrypted RTP 
 
 SIPKit is a production candidate. To qualify it for your deployment, check two-way audio, incoming calls on a locked iPhone and network handover with your own PBX. The [test guide](CONTRIBUTING.md#test-with-a-pbx-and-iphone) covers those checks.
 
-See the [SIPKitPhone guide](Sources/SIPKitPhone/SIPKitPhone.docc/SIPKitPhone.md) for event handling, CallKit callbacks and the lower-level APIs. For contributors, see [building and testing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
+See the [SIPKitPhone guide](Sources/SIPKitPhone/SIPKitPhone.docc/SIPKitPhone.md) for event handling, CallKit callbacks and the lower-level APIs. Read the [changelog](CHANGELOG.md) for recent changes. For contributors, see [building and testing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
 
 SIPKit is available under the [MIT license](LICENSE). The bundled codec has its own [license](ThirdParty/Opus-LICENSE.txt) and [source information](ThirdParty/Opus-VERSION.txt).
