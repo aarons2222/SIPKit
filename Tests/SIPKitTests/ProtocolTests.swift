@@ -103,3 +103,25 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     let parameters = try OpusSDP.parameters(in: offer)
     #expect(parameters.maximumAverageBitrate == 12_000 && parameters.inBandFEC)
 }
+
+@Test func mediaNeedsAConnectionAddressIndependentOfTheOrigin() throws {
+    let base = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=Test\r\nt=0 0\r\nm=audio 41000 RTP/AVP 0\r\n"
+    #expect(throws: SIPKitError.self) { try SessionDescription(data: Data(base.utf8)) }
+    let stream = base + "c=IN IP4 192.0.2.12\r\n"
+    let parsed = try SessionDescription(data: Data(stream.utf8))
+    #expect(try AudioSDP.parameters(in: parsed).address == "192.0.2.12")
+    #expect(throws: SIPKitError.self) { try SessionDescription(data: Data((stream + "c=IN IP4 192.0.2.13\r\n").utf8)) }
+    let second = stream + "m=audio 41002 RTP/AVP 8\r\n"
+    #expect(throws: SIPKitError.self) { try SessionDescription(data: Data(second.utf8)) }
+}
+
+@Test func remoteHoldCannotBeOverriddenByAConflictingDirection() throws {
+    var offer = try AudioSDP.offer(address: "192.0.2.1", port: 41000)
+    offer.media[0].attributes += ["inactive", "sendrecv"]
+    #expect(throws: SIPKitError.self) { try AudioSDP.parameters(in: offer) }
+    offer = try AudioSDP.offer(address: "192.0.2.1", port: 41000)
+    offer.attributes = ["sendonly"]
+    #expect(try AudioSDP.parameters(in: offer).direction == .sendrecv)
+    offer.attributes.append("recvonly")
+    #expect(throws: SIPKitError.self) { try AudioSDP.parameters(in: offer) }
+}

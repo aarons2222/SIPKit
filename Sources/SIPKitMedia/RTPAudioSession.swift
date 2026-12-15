@@ -112,7 +112,12 @@ public actor RTPAudioSession {
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
     private func publish(_ frame: [Float]) { for subscriber in subscribers.values { subscriber.yield(frame) } }
     public func setMuted(_ value: Bool) { muteState.setMuted(value) }
-    public func setHeld(_ value: Bool) { held = value; nextMarker = true; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
+    public func setHeld(_ value: Bool) {
+        guard held != value else { return }
+        // A suspended keypad task must observe a hold even if the call resumes before its next packet.
+        if value { mediaGeneration = UUID() }
+        held = value; nextMarker = true; resetPlayout()
+    }
     public func send(samples: [Float]) async throws {
         guard !starting else { return }
         guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }

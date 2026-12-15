@@ -114,7 +114,9 @@ struct RTPReceptionStatistics: Sendable {
     private(set) var ssrc: UInt32?
     private var base: UInt32 = 0, highest: UInt32 = 0, received: UInt32 = 0
     private var previousExpected: UInt32 = 0, previousReceived: UInt32 = 0
-    private var seen: Set<UInt32> = []
+    // Each extended sequence has a unique slot within the reordering window.
+    // Recording a packet never needs to rebuild the entire history.
+    private var seen = [UInt32?](repeating: nil, count: 512)
     private var transit: UInt32?
     private var jitter: Double = 0
     mutating func receive(_ packet: RTPPacket, arrival: TimeInterval, measureJitter: Bool = true) {
@@ -123,10 +125,10 @@ struct RTPReceptionStatistics: Sendable {
         let delta = Int16(bitPattern: packet.sequenceNumber &- UInt16(truncatingIfNeeded: highest))
         if delta < 0, UInt32(-Int32(delta)) > highest { return }
         let extended = delta >= 0 ? highest &+ UInt32(delta) : highest &- UInt32(-Int32(delta))
-        guard extended >= base, !seen.contains(extended),
-              extended >= highest || highest - extended < 512 else { return }
-        highest = max(highest, extended); seen.insert(extended); received &+= 1
-        if seen.count > 512 { seen = seen.filter { highest &- $0 < 512 } }
+        let slot = Int(extended) % seen.count
+        guard extended >= base, seen[slot] != extended,
+              extended >= highest || highest - extended < seen.count else { return }
+        highest = max(highest, extended); seen[slot] = extended; received &+= 1
         guard measureJitter else { return }
         let current = UInt32(truncatingIfNeeded: UInt64(max(0, arrival) * clockRate)) &- packet.timestamp
         if let transit { jitter += (Double(abs(Int64(Int32(bitPattern: current &- transit)))) - jitter) / 16 }

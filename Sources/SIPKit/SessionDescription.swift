@@ -61,7 +61,15 @@ public struct SessionDescription: Equatable, Sendable {
                 let fields = value.split(separator: " ")
                 guard fields.count == 3, fields[0] == "IN", ["IP4", "IP6"].contains(fields[1]),
                       !fields[2].contains("/") else { throw SIPKitError.invalidSDP("Only unicast IP media is supported") }
-                if media.isEmpty { address = String(fields[2]) } else { media[media.count - 1].connectionAddress = String(fields[2]) }
+                if media.isEmpty {
+                    guard address == nil else { throw SIPKitError.invalidSDP("Multiple session connections") }
+                    address = String(fields[2])
+                } else {
+                    guard media[media.count - 1].connectionAddress == nil else {
+                        throw SIPKitError.invalidSDP("Multiple connections for a unicast stream")
+                    }
+                    media[media.count - 1].connectionAddress = String(fields[2])
+                }
             case "m=":
                 let fields = value.split(separator: " ")
                 guard fields.count >= 4, let port = UInt16(fields[1]), media.count < 16 else { throw SIPKitError.invalidSDP("Invalid media line") }
@@ -73,6 +81,10 @@ public struct SessionDescription: Equatable, Sendable {
         }
         guard let sessionID, let version, let connection = address ?? originAddress, !media.isEmpty else {
             throw SIPKitError.invalidSDP("Missing origin or media")
+        }
+        // The origin identifies the author of the SDP. Only c= specifies a media destination.
+        guard address != nil || media.allSatisfy({ $0.port == 0 || $0.connectionAddress != nil }) else {
+            throw SIPKitError.invalidSDP("Missing media connection")
         }
         self.init(sessionID: sessionID, version: version, address: connection, attributes: attributes, media: media)
     }
@@ -250,8 +262,13 @@ public enum AudioSDP {
                 guard item.port < UInt16.max else { throw SIPKitError.invalidSDP("No adjacent RTCP port") }
                 rtcpPort = item.port + 1
             }
-            let inherited = description.attributes.compactMap(MediaDirection.init(rawValue:)).last ?? .sendrecv
-            let direction = ["0.0.0.0", "::"].contains(address) ? MediaDirection.inactive : item.direction ?? inherited
+            let sessionDirections = Set(description.attributes.compactMap(MediaDirection.init(rawValue:)))
+            let mediaDirections = Set(item.attributes.compactMap(MediaDirection.init(rawValue:)))
+            guard sessionDirections.count <= 1, mediaDirections.count <= 1 else {
+                throw SIPKitError.invalidSDP("Conflicting media directions")
+            }
+            let direction = ["0.0.0.0", "::"].contains(address) ? MediaDirection.inactive
+                : mediaDirections.first ?? sessionDirections.first ?? .sendrecv
             return .init(codec: codec, mediaIndex: index, address: address, port: item.port, rtcpAddress: rtcpAddress, rtcpPort: rtcpPort,
                          payloadType: payload, telephoneEventPayloadType: event?.0, telephoneEventClock: event?.1 ?? codec.clockRate,
                          telephoneEventCodes: event?.2 ?? [], direction: direction, maximumAverageBitrate: bitrate,
