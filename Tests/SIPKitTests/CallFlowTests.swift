@@ -1822,3 +1822,37 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await client.disconnect()
     }
 }
+
+@Test(.timeLimit(.minutes(1))) func transferMetadataFollowsTheAcceptedInviteWithoutChangingTheDialog() async throws {
+    var config = try account()
+    config.observedInviteHeaders = ["X-Transfer-From", "Remote-Party-ID", "Authorization"]
+    let peer = TestTransport(), client = SIPClient(account: config, transportFactory: { peer })
+    try await client.connect()
+    var events = client.events.makeAsyncIterator()
+    var invite = try incoming()
+    invite["x-transfer-from"] = "Original caller"
+    invite["Authorization"] = "Excluded"
+    invite["X-Unrelated"] = "Excluded"
+    await peer.inject(invite)
+    let call = try await nextCall(.incoming, events: &events)
+    #expect(call.remoteInvite?.sequence == 42)
+    #expect(call.remoteInvite?.headers == [SIPHeader("x-transfer-from", "Original caller")])
+    try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+    let to = try #require(await peer.next(1)["To"])
+    await peer.inject(try inDialog("ACK", invite: invite, to: to, sequence: 42))
+    _ = try await nextCall(.active, events: &events)
+
+    var change = try inDialog("INVITE", invite: invite, to: to, sequence: 43)
+    change["X-Transfer-From"] = nil
+    change["Remote-Party-ID"] = "<sip:original@example.com>;party=calling"
+    change["Content-Type"] = "application/sdp"
+    change.body = try AudioSDP.offer(address: "192.0.2.22", port: 43000, codecs: [.pcma]).encoded()
+    await peer.inject(change)
+    #expect(try await peer.next(2).status == 200)
+    let restored = try await nextCall(.active, events: &events)
+    #expect(restored.id == call.id && restored.remoteURI == call.remoteURI)
+    #expect(restored.remoteInvite?.sequence == 43)
+    #expect(restored.remoteInvite?.headers == [SIPHeader("Remote-Party-ID", "<sip:original@example.com>;party=calling")])
+    #expect(await client.negotiatedCodec(for: call.id) == .pcma)
+    await client.disconnect()
+}
