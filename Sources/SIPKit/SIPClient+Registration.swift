@@ -37,6 +37,8 @@ extension SIPClient {
         var task: Task<Void, Never>?
         var scheduleID = UUID()
         var desired = false
+        // A connect-only client can receive calls until explicit sign-out starts.
+        var signedOut = false
         var intent = UUID()
         var retryDelay = 1.0
         var minimumLifetime = 0
@@ -95,6 +97,8 @@ extension SIPClient {
         }
     }
 
+    var acceptsAccountRequests: Bool { !retired && !registrationContext.signedOut }
+
     /// An explicit registration renews the binding on the wire. Concurrent renewals share one transaction.
     public func register() async throws { try await register(forceRefresh: true) }
 
@@ -127,7 +131,10 @@ extension SIPClient {
             if enabled { try await self.runRegistration() }
             else {
                 guard self.calls.isEmpty else { throw Self.unregisterBusy }
-                self.registrationContext.task?.cancel(); self.registrationContext.task = nil
+                // Check for queued incoming calls before closing admission. Keep it
+                // closed across a failed removal until the next confirmed registration.
+                self.registrationContext.signedOut = true
+                self.cancelRegistrationSchedule()
                 if !self.registrationContext.contacts.isEmpty {
                     try await self.connectForRegistration()
                     _ = try await self.performRegistration(expires: 0)
@@ -154,6 +161,7 @@ extension SIPClient {
             let expires = try await performRegistration(expires: max(account.registrationLifetime, registrationContext.minimumLifetime))
             guard registrationContext.operationID == token, !Task.isCancelled else { throw CancellationError() }
             guard connectionGeneration == generation, connectionInfo != nil else { throw SIPKitError.transport("Registration connection closed") }
+            registrationContext.signedOut = false
             emit(.registration(.registered(expires: Date().addingTimeInterval(Double(expires)))))
             registrationContext.retryDelay = 1
             if registrationContext.desired { scheduleRegistration(after: Self.refreshDelay(expires: expires, requested: max(account.registrationLifetime, registrationContext.minimumLifetime))) }
@@ -220,6 +228,11 @@ extension SIPClient {
             if wasEnabled, registrationContext.intent == intent {
                 setRegistrationIntent(true)
                 scheduleRegistrationRetry()
+            }
+            throw error
+        } catch {
+            if registrationContext.intent == intent, registrationContext.signedOut, !retired {
+                emit(.registration(.failed(String(describing: error))))
             }
             throw error
         }

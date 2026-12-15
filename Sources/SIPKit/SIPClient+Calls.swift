@@ -85,7 +85,8 @@ extension SIPClient {
         if let current = dialogs.records[id], current.call.phase == .ringing { emit(.callChanged(current.call)) }
     }
     public func incomingOffer(_ id: UUID) throws -> SessionDescription {
-        guard let record = dialogs.records[id], let offer = record.remoteSDP, !record.call.outgoing else { throw SIPKitError.invalidState("No incoming offer") }
+        guard let record = dialogs.records[id], record.endedAt == nil, !record.call.outgoing,
+              let offer = record.remoteSDP else { throw SIPKitError.invalidState("No incoming offer") }
         return offer
     }
     public func answer(_ id: UUID, description: SessionDescription) async throws {
@@ -160,6 +161,9 @@ extension SIPClient {
         guard let record = dialogs.records[id], record.call.phase == .active, let local = record.localSDP else {
             throw SIPKitError.invalidState("Call is not ready for a hold change")
         }
+        // A pending hold has not yet changed localHeld. An opposite request must
+        // not succeed as a no-op while the first change can still commit.
+        guard !record.offerPending else { throw SIPKitError.invalidState("A media negotiation is in progress") }
         if record.call.localHeld == held { return }
         let offer = local.withDirection(held ? .sendonly : .sendrecv)
         try await negotiate(id, description: offer, held: held)
@@ -190,19 +194,24 @@ extension SIPClient {
     }
     private func negotiate(_ id: UUID, description: SessionDescription, held: Bool?) async throws {
         try Task.checkCancellation()
-        // Once an offer is on the wire, finish its ACK and media transition even if the UI task is cancelled.
-        let negotiation = Task { try await self.performNegotiation(id, description: description, held: held) }
-        try await negotiation.value
-    }
-    private func performNegotiation(_ id: UUID, description: SessionDescription, held: Bool?) async throws {
+        // Reserve the offer before yielding, including while the negotiation task is queued.
         guard var record = dialogs.records[id], record.endedAt == nil, [.active, .recovering].contains(record.call.phase), !record.offerPending else {
             throw SIPKitError.invalidState("Dialog is not ready for negotiation")
         }
         _ = try AudioSDP.parameters(in: description, codecs: account.codecs)
         let token = UUID(), wasRecovering = record.call.phase == .recovering
-        var accepted = false
         record.negotiationGeneration = token; record.offerPending = true; dialogs.records[id] = record
+        // Once an offer is on the wire, finish its ACK even if the UI task is cancelled.
+        let negotiation = Task {
+            try await self.performNegotiation(id, description: description, held: held, token: token, wasRecovering: wasRecovering)
+        }
+        try await negotiation.value
+    }
+    private func performNegotiation(_ id: UUID, description: SessionDescription, held: Bool?,
+                                    token: UUID, wasRecovering: Bool) async throws {
+        guard dialogs.records[id]?.negotiationGeneration == token, dialogs.records[id]?.endedAt == nil else { throw CancellationError() }
         defer { if dialogs.records[id]?.negotiationGeneration == token { dialogs.records[id]?.offerPending = false; dialogs.records[id]?.negotiationGeneration = nil } }
+        var accepted = false
         do {
             let response = try await requestInDialog("INVITE", id: id, description: description)
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
@@ -379,7 +388,7 @@ extension SIPClient {
     }
 
     func receiveInvite(_ message: SIPMessage) async throws {
-        guard !retired else { try await respond(to: message, code: 480, reason: "Temporarily Unavailable"); return }
+        guard acceptsAccountRequests else { try await respond(to: message, code: 480, reason: "Temporarily Unavailable"); return }
         guard Self.parameter("tag", in: message["To"]!) == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
         guard calls.count < 2 else { try await respond(to: message, code: 486, reason: "Busy Here"); return }
         guard !dialogs.records.values.contains(where: { $0.call.dialogID == message["Call-ID"] && $0.endedAt == nil }) else { try await respond(to: message, code: 482, reason: "Loop Detected"); return }
@@ -503,8 +512,9 @@ extension SIPClient {
     private func scheduleAnswerRetransmission(_ id: UUID) {
         guard dialogs.records[id]?.endedAt == nil, let sequence = dialogs.records[id]?.awaitingACK else { return }
         dialogs.records[id]?.answerTimer?.cancel()
+        let deadline = ContinuousClock.now + answerACKTimeout
         dialogs.records[id]?.answerTimer = Task { [weak self] in
-            let clock = ContinuousClock(), deadline = clock.now.advanced(by: .seconds(32))
+            let clock = ContinuousClock()
             var interval = 0.5
             while clock.now < deadline {
                 do { try await clock.sleep(until: min(clock.now.advanced(by: .seconds(interval)), deadline)) } catch { return }
@@ -517,6 +527,9 @@ extension SIPClient {
     }
     private func expireAnswer(_ id: UUID, sequence: UInt32) async {
         guard dialogs.records[id]?.endedAt == nil, dialogs.records[id]?.awaitingACK == sequence else { return }
+        // This is the retransmission task. Leave it uncancelled so the BYE
+        // transaction can run after finish() releases the local call.
+        dialogs.records[id]?.answerTimer = nil
         finish(id, reason: .failure("ACK timeout"))
         _ = try? await requestInDialog("BYE", id: id, allowEnded: true)
     }

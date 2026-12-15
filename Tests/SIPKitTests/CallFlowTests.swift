@@ -1530,3 +1530,131 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await client.disconnect()
     }
 }
+
+@Suite(.timeLimit(.minutes(1))) struct CallLifecycleFollowUpTests {
+    @Test func missingAnswerACKSendsByeAfterReleasingTheCall() async throws {
+        let peer = TestTransport()
+        let client = try SIPClient(account: account(), transportFactory: { peer },
+                                   answerACKTimeout: .milliseconds(100), sessionTimerSleep: { try await Task.sleep(for: $0) })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 41000))
+        let accepted = try await peer.next(1)
+        #expect(accepted.status == 200)
+        let failed = try await nextCall(.failed, events: &events)
+        #expect(failed.endReason == .failure("ACK timeout"))
+        #expect(await client.calls.isEmpty)
+        var index = 2
+        var bye = try await peer.next(index)
+        while bye.status == 200 {
+            index += 1
+            bye = try await peer.next(index)
+        }
+        #expect(bye.method == "BYE")
+        #expect(bye["Call-ID"] == invite["Call-ID"])
+        #expect(bye["From"] == accepted["To"])
+        await peer.inject(reply(bye))
+        await client.disconnect()
+    }
+
+    @Test func failedRingingWritePreservesTryingForDuplicateInvite() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        let trying = try await peer.next(0)
+        await peer.failNextResponse(180)
+        await #expect(throws: SIPKitError.self) { try await client.ring(call.id) }
+        await peer.inject(invite)
+        let repeated = try await peer.next(2)
+        #expect(repeated.status == 100)
+        #expect(repeated == trying)
+        #expect(await client.calls == [call])
+        try await client.ring(call.id)
+        #expect(try await peer.next(3).status == 180)
+        await client.disconnect()
+    }
+
+    @Test func endedCallCannotReturnAnIncomingOffer() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        await peer.inject(try incoming())
+        let call = try await nextCall(.incoming, events: &events)
+        _ = try await client.incomingOffer(call.id)
+        try await client.reject(call.id)
+        await #expect(throws: SIPKitError.self) { try await client.incomingOffer(call.id) }
+        await client.disconnect()
+    }
+
+    @Test func unholdCannotSucceedWhileAHoldIsBeingNegotiated() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let id = try await client.dial(SIPURI("sip:200@example.com"), offer: OpusSDP.offer(address: "192.0.2.10", port: 41000))
+        let invite = try await peer.next(0)
+        await peer.inject(reply(invite, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
+        _ = try await nextCall(.active, events: &events)
+        let holding = Task { try await client.setHeld(true, callID: id) }
+        let request = try await peer.next(2)
+        await #expect(throws: SIPKitError.self) { try await client.setHeld(false, callID: id) }
+        let answer = try OpusSDP.answer(to: SessionDescription(data: request.body), address: "192.0.2.20", port: 40002)
+        await peer.inject(reply(request, body: try answer.encoded()))
+        try await holding.value
+        #expect(await client.calls.first?.localHeld == true)
+        await client.disconnect()
+    }
+
+    @Test func failedSignOutStopsCallsAndReportsTheFailedRemoval() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registering = Task { try await client.register() }
+        await peer.inject(reply(try await peer.next(0)))
+        try await registering.value
+        let removal = Task { try await client.unregister() }
+        await peer.inject(reply(try await peer.next(1), status: 503))
+        await #expect(throws: SIPKitError.self) { try await removal.value }
+        guard case .failed = await client.registrationState else {
+            Issue.record("A failed removal must not leave a stale registered state")
+            return
+        }
+        await peer.inject(try incoming())
+        #expect(try await peer.next(2).status == 480)
+        #expect(await client.calls.isEmpty)
+        let retry = Task { try await client.unregister() }
+        let request = try await peer.next(3)
+        #expect(request["Expires"] == "0")
+        await peer.inject(reply(request))
+        try await retry.value
+        #expect(await client.registrationState == .unregistered)
+        await client.disconnect()
+    }
+
+    @Test func lateInviteDuringAndAfterSignOutCannotRing() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        let registering = Task { try await client.register() }
+        await peer.inject(reply(try await peer.next(0)))
+        try await registering.value
+        let removal = Task { try await client.unregister() }
+        let request = try await peer.next(1)
+        #expect(request["Expires"] == "0")
+        await peer.inject(try incoming())
+        #expect(try await peer.next(2).status == 480)
+        await peer.inject(reply(request))
+        try await removal.value
+        await peer.inject(try incoming())
+        #expect(try await peer.next(3).status == 480)
+        #expect(await client.calls.isEmpty)
+        let again = Task { try await client.register() }
+        await peer.inject(reply(try await peer.next(4)))
+        try await again.value
+        await peer.inject(try incoming())
+        #expect(try await peer.next(5).status == 100)
+        #expect(await client.calls.count == 1)
+        await client.disconnect()
+    }
+}
