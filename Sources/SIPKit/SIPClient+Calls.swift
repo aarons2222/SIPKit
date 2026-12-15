@@ -394,7 +394,8 @@ extension SIPClient {
         guard Self.parameter("tag", in: message["To"]!) == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
         guard calls.count < 2 else { try await respond(to: message, code: 486, reason: "Busy Here"); return }
         guard !dialogs.records.values.contains(where: { $0.call.dialogID == message["Call-ID"] && $0.endedAt == nil }) else { try await respond(to: message, code: 482, reason: "Loop Detected"); return }
-        guard let from = message["From"], Self.parameter("tag", in: from) != nil, let contact = message["Contact"] else {
+        guard let from = message["From"], Self.parameter("tag", in: from) != nil, let contact = message["Contact"],
+              let sequence = message.cseq?.number else {
             throw SIPKitError.invalidMessage("A From tag and Contact are required")
         }
         var timeout = account.inviteRingingTimeout
@@ -410,6 +411,7 @@ extension SIPClient {
         let timer = try SessionTimer.accepting(message)
         let id = UUID(), local = message["To"]! + ";tag=" + UUID().uuidString
         var call = SIPCall(id: id, dialogID: message["Call-ID"]!, remoteURI: try Self.addressURI(from), outgoing: false, phase: .incoming)
+        call.remoteInvite = SIPRemoteInvite(message, sequence: sequence, observing: account.observedInviteHeaders)
         if let start = Self.addressStart(in: from) {
             let display = from[..<start].trimmingCharacters(in: .whitespaces)
             call.remoteDisplayName = display.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
@@ -417,7 +419,7 @@ extension SIPClient {
         let routes = try message.values(for: "Record-Route").flatMap(Self.headerList).map(Self.addressURI)
         dialogs.records[id] = Dialog(call: call, invite: message, localHeader: local, remoteHeader: from,
             target: try Self.addressURI(contact), routes: routes, localCSeq: UInt32.random(in: 1...1_000_000),
-            remoteCSeq: message.cseq!.number, remoteSDP: offer, proposedSessionTimer: timer,
+            remoteCSeq: sequence, remoteSDP: offer, proposedSessionTimer: timer,
             peerAllowsUpdate: SessionTimer.allowsUpdate(message))
         let deadline = ContinuousClock.now + timeout
         dialogs.records[id]?.ringingDeadline = Task { [weak self] in
@@ -487,6 +489,9 @@ extension SIPClient {
         }
         record.awaitingACK = isInvite ? sequence : nil
         record.awaitingSDPAnswer = isInvite && remote == nil
+        if isInvite {
+            record.call.remoteInvite = SIPRemoteInvite(message, sequence: sequence, observing: account.observedInviteHeaders)
+        }
         record.offerPending = true
         if message["Allow"] != nil { record.peerAllowsUpdate = SessionTimer.allowsUpdate(message) }
         if let contact = message["Contact"] { record.target = try Self.addressURI(contact) }
