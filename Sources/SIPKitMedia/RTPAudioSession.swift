@@ -84,11 +84,11 @@ public actor RTPAudioSession {
             while !Task.isCancelled {
                 deadline += .milliseconds(20)
                 do { try await clock.sleep(until: deadline) } catch { break }
-                if deadline.duration(to: clock.now) > .milliseconds(80) {
-                    deadline = clock.now
-                    await self?.resetPlayout()
-                }
-                await self?.playout()
+                let now = clock.now
+                let lateness = deadline.duration(to: now)
+                let stalled = lateness > .milliseconds(80)
+                if stalled { deadline = now }
+                await self?.playout(at: now, afterStall: stalled ? lateness : nil)
             }
         } }
         if controlTask == nil { controlTask = Task { [weak self, controlSocket] in
@@ -247,8 +247,11 @@ public actor RTPAudioSession {
         jitter.insert(packet, frameSamples: samples)
     }
     private func resetPlayout() { jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
-    private func playout() {
+    private func playout(at now: ContinuousClock.Instant, afterStall lateness: Duration?) {
         guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly else { return }
+        if let lateness, jitter.recoverAfterStall(at: now, lateness: lateness) {
+            decodedSamples.removeAll(keepingCapacity: true)
+        }
         for _ in 0..<8 where decodedSamples.count < 960 {
             let item = jitter.pop()
             do {
