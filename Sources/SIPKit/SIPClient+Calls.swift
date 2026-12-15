@@ -54,6 +54,7 @@ extension SIPClient {
     public func dial(_ destination: SIPURI, offer: SessionDescription, id: UUID = UUID()) async throws -> UUID {
         try Task.checkCancellation()
         try requireUsableClient()
+        guard !registrationContext.signedOut else { throw SIPKitError.invalidState("Register again before dialling") }
         guard connectionInfo != nil else { throw SIPKitError.invalidState("Connect before dialling") }
         prune()
         guard dialogs.cancelledDials[id] == nil else { throw CancellationError() }
@@ -236,8 +237,9 @@ extension SIPClient {
             default: dialogLost = false
             }
             if dialogs.records[id]?.endedAt == nil, dialogs.records[id]?.negotiationGeneration == token, wasRecovering || accepted || dialogLost {
-                finish(id, reason: .failure(String(describing: error)))
-                if accepted || dialogLost { Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) } }
+                if case SIPKitError.sipResponse(let status, _) = error { dialogs.records[id]?.call.lastStatus = status }
+                // A rejected recovery offer leaves the original dialog alive at the peer.
+                failEstablishedDialog(id, reason: String(describing: error))
             }
             throw error
         }
@@ -450,8 +452,7 @@ extension SIPClient {
                 dialogs.records[id] = record
                 publishMedia(remote, accepted: media, id: id)
             } catch {
-                finish(id, reason: .failure("Invalid SDP answer in ACK"))
-                Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) }
+                failEstablishedDialog(id, reason: "Invalid SDP answer in ACK")
                 return
             }
         } else { dialogs.records[id] = record }
@@ -611,9 +612,18 @@ extension SIPClient {
     }
     private func expireSession(_ id: UUID, token: UUID) {
         guard dialogs.records[id]?.sessionSchedule?.token == token else { return }
-        finish(id, reason: .failure("SIP session refresh expired"))
-        // finish cancels the timer task. Send BYE from a separate task.
-        Task { _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true) }
+        failEstablishedDialog(id, reason: "SIP session refresh expired")
+    }
+    func failEstablishedDialog(_ id: UUID, reason: String) {
+        guard let record = dialogs.records[id], record.endedAt == nil, record.established else { return }
+        finish(id, reason: .failure(reason))
+        // finish() cancels the dialog timers. Send BYE independently on the current flow only.
+        guard connectionInfo != nil else { return }
+        let generation = connectionGeneration
+        Task {
+            guard generation == connectionGeneration else { return }
+            _ = try? await self.requestInDialog("BYE", id: id, allowEnded: true)
+        }
     }
     func finish(_ id: UUID, reason: SIPCallEndReason) {
         guard var record = dialogs.records[id], record.endedAt == nil else { return }

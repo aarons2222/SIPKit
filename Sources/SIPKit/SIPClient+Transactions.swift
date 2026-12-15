@@ -239,22 +239,13 @@ extension SIPClient {
                         && Self.topViaBranch(value.invite) == Self.topViaBranch(message)
                 }
                 guard let (id, record) = original, !record.call.outgoing else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
-                let pendingInvite = [.incoming, .ringing].contains(record.call.phase)
                 let elsewhere = message.values(for: "Reason").contains { Self.parameter("cause", in: $0) == "200" }
-                if pendingInvite {
-                    dialogs.records[id]?.call.lastStatus = 487
-                    finish(id, reason: elsewhere ? .answeredElsewhere : .cancelled)
-                }
-                _ = try? await respond(to: message, code: 200, reason: "OK", to: record.localHeader)
-                if pendingInvite, generation == connectionGeneration {
-                    _ = try? await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
-                }
+                await acknowledgeTermination(message, id: id, record: record, reason: elsewhere ? .answeredElsewhere : .cancelled)
             case "BYE":
                 guard let id = matched, var record = dialogs.records[id], record.endedAt == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
                 guard sequence.number > record.remoteCSeq else { try await respond(to: message, code: 500, reason: "CSeq Out Of Order"); return }
                 record.remoteCSeq = sequence.number; dialogs.records[id] = record
-                finish(id, reason: .remote)
-                _ = try? await respond(to: message, code: 200, reason: "OK")
+                await acknowledgeTermination(message, id: id, record: record, reason: .remote)
             default: try await respond(to: message, code: 405, reason: "Method Not Allowed")
             }
         } catch SessionTimer.NegotiationError.intervalTooSmall(let minimum) {
@@ -264,6 +255,19 @@ extension SIPClient {
             if method != "ACK", generation == connectionGeneration {
                 _ = try? await respond(to: message, code: 488, reason: "Not Acceptable Here")
             }
+        }
+    }
+
+    private func acknowledgeTermination(_ request: SIPMessage, id: UUID, record: Dialog, reason: SIPCallEndReason) async {
+        // BYE on an early dialog also needs a final response to the outstanding INVITE.
+        // A CANCEL received after the final response has no effect on the dialog.
+        let pending = !record.call.outgoing && [.incoming, .ringing].contains(record.call.phase)
+        if pending { dialogs.records[id]?.call.lastStatus = 487 }
+        if pending || request.method == "BYE" { finish(id, reason: reason) }
+        let generation = connectionGeneration
+        _ = try? await respond(to: request, code: 200, reason: "OK", to: request.method == "CANCEL" ? record.localHeader : nil)
+        if pending, generation == connectionGeneration {
+            _ = try? await respond(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
         }
     }
 
