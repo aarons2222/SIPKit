@@ -84,11 +84,11 @@ public actor RTPAudioSession {
             while !Task.isCancelled {
                 deadline += .milliseconds(20)
                 do { try await clock.sleep(until: deadline) } catch { break }
-                if deadline.duration(to: clock.now) > .milliseconds(80) {
-                    deadline = clock.now
-                    await self?.resetPlayout()
-                }
-                await self?.playout()
+                let now = clock.now
+                let lateness = deadline.duration(to: now)
+                let stalled = lateness > .milliseconds(80)
+                if stalled { deadline = now }
+                await self?.playout(at: now, afterStall: stalled ? lateness : nil)
             }
         } }
         if controlTask == nil { controlTask = Task { [weak self, controlSocket] in
@@ -112,7 +112,12 @@ public actor RTPAudioSession {
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
     private func publish(_ frame: [Float]) { for subscriber in subscribers.values { subscriber.yield(frame) } }
     public func setMuted(_ value: Bool) { muteState.setMuted(value) }
-    public func setHeld(_ value: Bool) { held = value; nextMarker = true; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
+    public func setHeld(_ value: Bool) {
+        guard held != value else { return }
+        // A suspended keypad task must observe a hold even if the call resumes before its next packet.
+        if value { mediaGeneration = UUID() }
+        held = value; nextMarker = true; resetPlayout()
+    }
     public func send(samples: [Float]) async throws {
         guard !starting else { return }
         guard let remote, !stopped else { throw SIPKitError.invalidState("RTP session has no remote media") }
@@ -242,8 +247,11 @@ public actor RTPAudioSession {
         jitter.insert(packet, frameSamples: samples)
     }
     private func resetPlayout() { jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
-    private func playout() {
+    private func playout(at now: ContinuousClock.Instant, afterStall lateness: Duration?) {
         guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly else { return }
+        if let lateness, jitter.recoverAfterStall(at: now, lateness: lateness) {
+            decodedSamples.removeAll(keepingCapacity: true)
+        }
         for _ in 0..<8 where decodedSamples.count < 960 {
             let item = jitter.pop()
             do {

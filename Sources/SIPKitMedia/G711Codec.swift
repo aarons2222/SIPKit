@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import SIPKit
 
@@ -6,7 +7,8 @@ import SIPKit
 public final class G711VoiceCodec: @unchecked Sendable {
     public let codec: AudioCodec
     private let encoderLock = NSLock(), decoderLock = NSLock()
-    private var decimator = G711Resampler(), interpolator = G711Resampler()
+    private var decimationHistory = [Float](repeating: 0, count: 96 - 6)
+    private var interpolationHistory = [Float](repeating: 0, count: 16 - 1)
     private var previousFrame = [Float](repeating: 0, count: 960)
     private var concealmentGain: Float = 1
 
@@ -17,7 +19,7 @@ public final class G711VoiceCodec: @unchecked Sendable {
     public func encode(_ samples: [Float]) throws -> Data {
         guard samples.count == 960, samples.allSatisfy(\.isFinite) else { throw OpusError.invalidFrameSize(samples.count) }
         return encoderLock.withLock {
-            Data(decimator.downsample(samples).map {
+            Data(G711Resampler.downsample(samples, history: &decimationHistory).map {
                 let pcm = Int16(max(-32_768, min(32_767, ($0 * 32_768).rounded())))
                 return Self.encodeSample(pcm, codec: codec)
             })
@@ -29,7 +31,8 @@ public final class G711VoiceCodec: @unchecked Sendable {
         }
         return decoderLock.withLock {
             if let packet {
-                let decoded = interpolator.upsample(packet.map { Float(Self.decodeSample($0, codec: codec)) / 32_768 })
+                let samples = packet.map { Float(Self.decodeSample($0, codec: codec)) / 32_768 }
+                let decoded = G711Resampler.upsample(samples, history: &interpolationHistory)
                 previousFrame = decoded; concealmentGain = 1; return decoded
             }
             concealmentGain *= 0.85
@@ -74,7 +77,7 @@ public final class G711VoiceCodec: @unchecked Sendable {
 
 /// A 96-tap Hamming-windowed low-pass filter. Polyphase interpolation avoids
 /// processing inserted zeroes; decimation filters before reducing the rate.
-private struct G711Resampler {
+private enum G711Resampler {
     private static let taps: [Float] = {
         let count = 96, cutoff = 3_400.0 / 48_000
         var values = (0..<count).map { index -> Double in
@@ -86,30 +89,32 @@ private struct G711Resampler {
         for index in values.indices { values[index] /= sum }
         return values.map(Float.init)
     }()
-    private var history = [Float](repeating: 0, count: 96)
-    private var cursor = 0
-    mutating func downsample(_ samples: [Float]) -> [Float] {
-        var output: [Float] = []; output.reserveCapacity(samples.count / 6)
-        for (index, value) in samples.enumerated() {
-            history[cursor] = value; cursor = (cursor + 1) % 96
-            if index % 6 == 5 {
-                var sample: Float = 0
-                for tap in 0..<96 { sample += Self.taps[tap] * history[(cursor + 95 - tap) % 96] }
-                output.append(sample)
-            }
-        }
+    // vDSP walks the input oldest first. Reverse each filter only once.
+    private static let decimationFilter = Array(taps.reversed())
+    private static let phases: [[Float]] = (0..<6).map { phase in
+        (0..<16).reversed().map { 6 * taps[phase + $0 * 6] }
+    }
+
+    static func downsample(_ samples: [Float], history: inout [Float]) -> [Float] {
+        // The first output ends at sample 5, so it needs 90 samples of the previous frame.
+        let input = history + samples
+        var output = [Float](repeating: 0, count: samples.count / 6)
+        vDSP_desamp(input, 6, decimationFilter, &output, vDSP_Length(output.count), 96)
+        history = Array(input.suffix(history.count))
         return output
     }
-    mutating func upsample(_ samples: [Float]) -> [Float] {
-        var output: [Float] = []; output.reserveCapacity(samples.count * 6)
-        for value in samples {
-            history[cursor] = value; cursor = (cursor + 1) % 16
+
+    static func upsample(_ samples: [Float], history: inout [Float]) -> [Float] {
+        let input = history + samples
+        var output = [Float](repeating: 0, count: samples.count * 6)
+        output.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            // Each phase writes one lane of the interleaved 48 kHz output.
             for phase in 0..<6 {
-                var sample: Float = 0
-                for tap in 0..<16 { sample += 6 * Self.taps[phase + tap * 6] * history[(cursor + 15 - tap) % 16] }
-                output.append(sample)
+                vDSP_conv(input, 1, phases[phase], 1, base + phase, 6, vDSP_Length(samples.count), 16)
             }
         }
+        history = Array(input.suffix(history.count))
         return output
     }
 }

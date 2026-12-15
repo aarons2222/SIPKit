@@ -45,3 +45,41 @@ func G711FiltersBeforeDecimatingAndConcealsLoss(_ codec: AudioCodec) throws {
     jitter.insert(first, frameSamples: 160); jitter.insert(second, frameSamples: 160)
     #expect(jitter.pop() == .packet(first)); #expect(jitter.pop() == .packet(second))
 }
+
+@Test(arguments: [AudioCodec.pcmu, .pcma])
+func g711ResamplingPreservesFilterHistoryAcrossShortPackets(_ codec: AudioCodec) throws {
+    // Decoding a one-sample packet first must preserve all six interpolation phases.
+    let decoder = try G711VoiceCodec(codec: codec)
+    let input = Data((0..<161).map { UInt8(truncatingIfNeeded: $0 * 71) })
+    let whole = try G711VoiceCodec(codec: codec).decode(input)
+    let split = try decoder.decode(input.prefix(1)) + decoder.decode(input.dropFirst())
+    #expect(whole.count == 966)
+    #expect(zip(whole, split).allSatisfy { abs($0 - $1) < 0.00001 })
+
+    // Compare an impulse spanning two 20 ms frames with a scalar reference for the original FIR.
+    let encoder = try G711VoiceCodec(codec: codec)
+    var frame = [Float](repeating: 0, count: 960)
+    frame[959] = 0.75
+    let encoded = try encoder.encode(frame) + encoder.encode([Float](repeating: 0, count: 960))
+    let cutoff = 3_400.0 / 48_000
+    let taps = (0..<96).map { index -> Double in
+        let d = Double(index) - 47.5
+        let window = 0.54 - 0.46 * cos(2 * .pi * Double(index) / 95)
+        return window * sin(2 * .pi * cutoff * d) / (.pi * d)
+    }
+    let sum = taps.reduce(0, +)
+    let pcm = input.map { Double(G711VoiceCodec.decodeSample($0, codec: codec)) / 32_768 }
+    var maximumError = 0.0
+    for index in whole.indices {
+        var reference = 0.0
+        for tap in 0...min(index / 6, 15) {
+            reference += pcm[index / 6 - tap] * 6 * taps[index % 6 + tap * 6] / sum
+        }
+        maximumError = max(maximumError, abs(Double(whole[index]) - reference))
+    }
+    #expect(maximumError < 0.00001)
+    for sample in 0..<16 {
+        let value = Int16((0.75 * 32_768 * taps[sample * 6] / sum).rounded())
+        #expect(encoded[159 + sample] == G711VoiceCodec.encodeSample(value, codec: codec))
+    }
+}

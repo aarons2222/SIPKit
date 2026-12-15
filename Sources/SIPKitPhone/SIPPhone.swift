@@ -101,7 +101,7 @@ public final class SIPPhone {
             throw SIPKitError.invalidState("No incoming call for this handle")
         }
         if let answer = answers[id] { try await answer.value; return }
-        if [.connecting, .active].contains(call.phase) { return }
+        if [.connecting, .active, .recovering].contains(call.phase) { return }
         let operation = Task { try await self.performAnswer(id) }
         answers[id] = operation; defer { answers[id] = nil }
         try await operation.value
@@ -129,8 +129,12 @@ public final class SIPPhone {
         try await client.hangUp(id)
     }
     public func setHeld(_ held: Bool, callID id: UUID) async throws {
-        if pendingFocusRestore?.previous == id { pendingFocusRestore = nil }
+        // CallKit may deliver an unhold directly, without a separate focus request.
+        // Use the same two-dialog negotiation and rollback as an explicit swap.
+        if !held, focusedCallID != id { try await focusCall(id); return }
+        guard !focusChanging, !callSetupActive else { throw SIPKitError.invalidState("An audio focus change is in progress") }
         try await client.setHeld(held, callID: id)
+        if pendingFocusRestore?.previous == id { pendingFocusRestore = nil }
         calls = await client.calls; refreshAudio()
     }
     public func setMuted(_ muted: Bool, callID id: UUID) async throws {
@@ -139,7 +143,8 @@ public final class SIPPhone {
         session.muteState.setMuted(muted)
     }
     public func sendDTMF(_ digits: String, callID id: UUID) async throws {
-        guard let session = media[id], ready.contains(id), calls.contains(where: { $0.id == id && !$0.localHeld }) else {
+        guard focusedCallID == id, let session = media[id], ready.contains(id),
+              calls.contains(where: { $0.id == id && !$0.localHeld }) else {
             throw SIPKitError.invalidState("No active media for this call")
         }
         guard (keypad[id]?.count ?? 0) < 32 else { throw SIPKitError.invalidState("The call's keypad queue is full") }
@@ -289,7 +294,9 @@ public final class SIPPhone {
 
     private func holdPrevious(except id: UUID) async throws -> Bool {
         guard let previous = focusedCallID, previous != id,
-              let call = await client.calls.first(where: { $0.id == previous }), call.phase == .active, !call.localHeld else { return false }
+              let call = await client.calls.first(where: { $0.id == previous }),
+              call.phase != .ending, !call.localHeld else { return false }
+        guard call.phase == .active else { throw SIPKitError.invalidState("The current call cannot be held yet") }
         try await client.setHeld(true, callID: previous); return true
     }
     private func consume(_ event: SIPEvent) async {

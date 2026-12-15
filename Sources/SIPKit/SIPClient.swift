@@ -23,6 +23,9 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     public var userAgent = "SIPKit/0.1"
     /// Receives the absolute new voicemail count from a message summary on this account's SIP connection.
     public var onMessageWaiting: (@Sendable (Int) -> Void)?
+    /// Case-insensitive names of incoming INVITE headers to expose on SIPCall.remoteInvite.
+    /// Supports PBX extension headers (X-*) and Remote-Party-ID. Values may contain caller data.
+    public var observedInviteHeaders: Set<String> = []
     public var tlsKeepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong
     public var transactionTimeout: Duration = .seconds(32)
     /// Maximum time to wait for an incoming answer or a final response after provisional progress.
@@ -52,12 +55,28 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
 
 public enum SIPCallPhase: String, Sendable { case incoming, dialling, ringing, connecting, active, recovering, ending, ended, failed }
 public enum SIPCallEndReason: Sendable, Equatable { case local, remote, declined, answeredElsewhere, cancelled, failure(String) }
+/// The last initial INVITE or accepted re-INVITE from the peer. A changed sequence
+/// can signal a transfer or a routine media refresh. It does not establish transfer success.
+public struct SIPRemoteInvite: Sendable, Equatable {
+    public let sequence: UInt32
+    public let headers: [SIPHeader]
+
+    init(_ invite: SIPMessage, sequence: UInt32, observing names: Set<String>) {
+        self.sequence = sequence
+        let selected = Set(names.map { $0.lowercased() })
+        headers = invite.headers.filter {
+            let name = $0.name.lowercased()
+            return (name.hasPrefix("x-") || name == "remote-party-id") && selected.contains(name)
+        }
+    }
+}
 public struct SIPCall: Sendable, Equatable, Identifiable {
     public let id: UUID
     public let dialogID: String
     public let remoteURI: SIPURI
     public let outgoing: Bool
     public internal(set) var remoteDisplayName: String = ""
+    public internal(set) var remoteInvite: SIPRemoteInvite?
     public internal(set) var phase: SIPCallPhase
     public internal(set) var localHeld = false
     public internal(set) var remoteHeld = false
@@ -87,7 +106,8 @@ public actor SIPClient {
     var registrationContext = RegistrationContext()
     static let unregisterBusy = SIPKitError.invalidState("Cannot unregister while a call is live")
     var retired = false
-    var reconnectOperation: Task<Void, Error>?
+    enum RecoveryResult { case preserved, connected, registered }
+    var reconnectOperation: Task<RecoveryResult, Error>?
     var reconnectOperationID = UUID()
     public private(set) var lastRegistrationStatus = 0
     public private(set) var registrationState: SIPRegistration = .unregistered
@@ -148,6 +168,7 @@ public actor SIPClient {
 
     public func connect() async throws {
         try requireUsableClient()
+        if let reconnectOperation { _ = try await reconnectOperation.value; return }
         try await connectForRegistration()
     }
     func connectForRegistration() async throws {

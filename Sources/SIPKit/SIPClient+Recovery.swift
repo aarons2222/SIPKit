@@ -5,22 +5,27 @@ extension SIPClient {
     /// relocates each RTP endpoint and calls renegotiate(); it owns route-change policy.
     public func reconnect(preservingIncomingCalls: Bool = false) async throws {
         try requireUsableClient()
-        if let operation = reconnectOperation { try await operation.value; return }
+        if let operation = reconnectOperation { _ = try await operation.value; return }
+        // A network notification must not cancel the registrar's removal transaction.
+        if let removal = registrationContext.operation, !registrationContext.operationEnabled {
+            try await removal.value
+            return
+        }
         if !calls.isEmpty { setRegistrationIntent(true) }
         let token = UUID(), intent = registrationContext.intent; reconnectOperationID = token
         let operation = Task {
             try Task.checkCancellation()
-            try await self.performReconnect(intent: intent, preservingIncomingCalls: preservingIncomingCalls)
+            return try await self.performReconnect(intent: intent, preservingIncomingCalls: preservingIncomingCalls)
         }
         reconnectOperation = operation; defer { if reconnectOperationID == token { reconnectOperation = nil } }
-        try await operation.value
+        _ = try await operation.value
     }
-    private func performReconnect(intent: UUID, preservingIncomingCalls: Bool) async throws {
+    private func performReconnect(intent: UUID, preservingIncomingCalls: Bool) async throws -> RecoveryResult {
         guard registrationContext.intent == intent else { throw CancellationError() }
         // The INVITE can reach this actor after the app checks its mirrored call inventory.
         if preservingIncomingCalls, connectionInfo != nil, calls.contains(where: {
             !$0.outgoing && [.incoming, .ringing, .connecting].contains($0.phase)
-        }) { return }
+        }) { return .preserved }
         connectionOperationID = UUID(); connectionOperation?.cancel(); connectionOperation = nil
         cancelRegistrationSchedule()
         let registration = registrationContext.operation
@@ -33,8 +38,12 @@ extension SIPClient {
         await old?.close(); _ = try? await registration?.value
         try Task.checkCancellation()
         guard registrationContext.intent == intent else { throw CancellationError() }
-        if registrationContext.desired { try await changeRegistration(enabled: true, forceRefresh: true) }
-        else { try await connect() }
+        if registrationContext.desired {
+            try await changeRegistration(enabled: true, forceRefresh: true)
+            return .registered
+        }
+        try await connectForRegistration()
+        return .connected
     }
 
     func connectionLost(_ reason: String, generation: UUID) async {
@@ -63,6 +72,6 @@ extension SIPClient {
     }
     private func expireRecovery(_ id: UUID) {
         guard dialogs.records[id]?.call.phase == .recovering else { return }
-        finish(id, reason: .failure("Connection recovery timed out"))
+        failEstablishedDialog(id, reason: "Connection recovery timed out")
     }
 }

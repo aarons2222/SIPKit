@@ -467,3 +467,74 @@ func variableDurationLossConcealsOnlyTheMissingSamples(clock: UInt32) {
     #expect(buffer.pop() == .packet(third))
     #expect(buffer.lastFrameSamples == Int(frame))
 }
+
+@Test func receiveWindowRejectsOldDuplicatesAcrossSequenceWrap() throws {
+    var statistics = RTPReceptionStatistics(clockRate: 8_000)
+    func packet(_ offset: UInt32) -> RTPPacket {
+        RTPPacket(payloadType: 8, sequenceNumber: UInt16(truncatingIfNeeded: 65_500 + offset),
+                  timestamp: offset * 160, ssrc: 7, payload: Data([1]))
+    }
+    for index in UInt32(0)...1_100 where index != 200 && index != 1_000 {
+        statistics.receive(packet(index), arrival: Double(index) / 50)
+    }
+    statistics.receive(packet(200), arrival: 22.1) // outside the reordering window
+    statistics.receive(packet(1_000), arrival: 22.2)
+    statistics.receive(packet(1_000), arrival: 22.3)
+    statistics.receive(packet(1_100), arrival: 22.4)
+    let snapshot = statistics.report(lastSR: 0, delay: 0)
+    let report = try #require(snapshot)
+    #expect(report.highestSequence == 66_600)
+    #expect(report.cumulativeLost == 1)
+}
+
+@Test(.timeLimit(.minutes(1))) func aBriefHoldCancelsTheRestOfATransferCode() async throws {
+    let sender = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    let remote = try AudioSDP.parameters(in: AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcma]))
+    try await sender.start(remote: remote)
+    try await peer.connect(host: "127.0.0.1", port: sender.localPort)
+    var packets = peer.datagrams.makeAsyncIterator()
+    let digits = Task { try await sender.sendDTMFSequence("123") }
+    let first = try RTPPacket(data: #require(await packets.next()))
+    #expect(first.payload.first == 1)
+    await sender.setHeld(true)
+    await sender.setHeld(false)
+    await #expect(throws: CancellationError.self) { try await digits.value }
+    try await sender.send(samples: Array(repeating: 0.1, count: 960))
+    while let data = await packets.next() {
+        let packet = try RTPPacket(data: data)
+        if packet.payloadType == remote.payloadType { break }
+        try #require(packet.payload.first == 1)
+    }
+    await sender.stop()
+}
+
+@Test func schedulerPausesKeepFreshAudioAndSkipStalePacketsAcrossTimestampWrap() {
+    let now = ContinuousClock.now
+    var jitter = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ index: UInt16) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: index, timestamp: (UInt32.max - 1_000) &+ UInt32(index) * 960,
+                  ssrc: 1, payload: Data([1]))
+    }
+    jitter.insert(packet(0), arrival: now - .milliseconds(110))
+    jitter.insert(packet(1), arrival: now - .milliseconds(90))
+    let briefPause = jitter.recoverAfterStall(at: now, lateness: .milliseconds(100))
+    #expect(!briefPause)
+    #expect(jitter.pop() == .packet(packet(0)))
+
+    let wake = now + .seconds(2)
+    jitter.insert(packet(3), arrival: wake - .milliseconds(40))
+    jitter.insert(packet(2), arrival: wake - .milliseconds(20))
+    let stalePrefix = jitter.recoverAfterStall(at: wake, lateness: .seconds(2))
+    #expect(stalePrefix)
+    #expect(jitter.pop() == .packet(packet(2)))
+    #expect(jitter.pop() == .packet(packet(3)))
+    jitter.insert(packet(4), arrival: wake)
+    let emptyBuffer = jitter.recoverAfterStall(at: wake + .seconds(1), lateness: .seconds(1))
+    #expect(emptyBuffer)
+    jitter.insert(packet(4))
+    jitter.insert(packet(5))
+    #expect(jitter.pop() == .waiting)
+    jitter.insert(packet(6))
+    #expect(jitter.pop() == .packet(packet(5)))
+}

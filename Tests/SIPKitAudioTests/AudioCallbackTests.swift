@@ -6,6 +6,30 @@ import SIPKitMedia
 
 @Suite struct AudioCallbackTests {
     @Test(.timeLimit(.minutes(1))) @MainActor
+    func changedHeadsetFormatStopsStaleConversionAndRequestsOneRestart() async throws {
+        let original = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let headset = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let (changes, signal) = AsyncStream<Void>.makeStream()
+        var restarts = 0
+        let processor = try CaptureProcessor(input: original, output: original) {
+            restarts += 1
+            signal.finish()
+        }
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: headset, frameCapacity: 320))
+        buffer.frameLength = 320
+        let tap = TapInvocation(callback: CallAudioCallbacks.inputTap(processor: processor), buffer: buffer)
+        await withCheckedContinuation { completion in
+            DispatchQueue(label: "SIPKit.Tests.RouteChange").async {
+                tap.run(); tap.run()
+                completion.resume()
+            }
+        }
+        for await _ in changes {}
+        for await _ in processor.frames { Issue.record("Unexpected audio from the old converter") }
+        #expect(restarts == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
     func microphoneTapAcceptsTheAudioQueue() async throws {
         let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
                                               channels: 1, interleaved: false))
