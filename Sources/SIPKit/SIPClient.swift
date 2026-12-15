@@ -98,13 +98,16 @@ public actor SIPClient {
     var dialogs = DialogState()
     var transactions = TransactionState()
 
+    let answerACKTimeout: Duration
     let sessionTimerSleep: @Sendable (Duration) async throws -> Void
 
     public init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
         self.init(account: account, transportFactory: transportFactory, sessionTimerSleep: { try await Task.sleep(for: $0) })
     }
     init(account: SIPAccount, transportFactory: (@Sendable () -> any SIPTransport)?,
+         answerACKTimeout: Duration = .seconds(32),
          sessionTimerSleep: @escaping @Sendable (Duration) async throws -> Void) {
+        self.answerACKTimeout = answerACKTimeout
         self.account = account
         self.sessionTimerSleep = sessionTimerSleep
         self.transportFactory = transportFactory ?? {

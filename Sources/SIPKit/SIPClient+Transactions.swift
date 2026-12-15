@@ -279,7 +279,7 @@ extension SIPClient {
             return
         }
         // A late notification on a shared transport must not update the next account.
-        guard !retired, case .request(_, let target) = message.startLine,
+        guard acceptsAccountRequests, case .request(_, let target) = message.startLine,
               target.user == account.identity.user,
               let to = message["To"], Self.parameter("tag", in: to) == nil,
               (try? Self.addressURI(to))?.user == account.identity.user,
@@ -301,7 +301,7 @@ extension SIPClient {
         // Only cache a successful acknowledgement on the flow that received the notification.
         let generation = connectionGeneration
         try await respond(to: message, code: 200, reason: "OK")
-        if !retired, generation == connectionGeneration { handler(count) }
+        if acceptsAccountRequests, generation == connectionGeneration { handler(count) }
     }
 
     private static func headerValue(_ name: String, in message: SIPMessage) -> String? {
@@ -350,6 +350,7 @@ extension SIPClient {
         if let description { response.body = try description.encoded(); response["Content-Type"] = "application/sdp" }
         guard let transport else { throw SIPKitError.transport("No active SIP transport") }
         let key = Self.transactionKey(request)
+        let prior = key.flatMap { transactions.serverCache[$0] }
         let generation = connectionGeneration
         if let key {
             // An unanswered INVITE may stay live beyond the normal transaction cache.
@@ -361,7 +362,9 @@ extension SIPClient {
         catch {
             let terminalDecision = request.method == "BYE" || request.method == "CANCEL" || (request.method == "INVITE" && code >= 300)
             if !terminalDecision, connectionGeneration == generation, let key, transactions.serverCache[key]?.message == response {
-                transactions.serverCache.removeValue(forKey: key)
+                // A failed 180 leaves the original 100 in force for a retransmission.
+                // Never restore a provisional response after a failed final answer.
+                transactions.serverCache[key] = code < 200 ? prior : nil
             }
             throw error
         }
