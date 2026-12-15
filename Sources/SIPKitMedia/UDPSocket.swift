@@ -12,6 +12,8 @@ public final class UDPSocket: @unchecked Sendable {
     private let source: DispatchSourceRead
     private var closed = false
     private var connected = false
+    // Only the serial read handler touches this storage. Each yielded Data owns its bytes.
+    private var receiveBuffer = [UInt8](repeating: 0, count: 65_536)
 
     public init(port: UInt16 = 0, ipv6: Bool = false) throws {
         family = ipv6 ? AF_INET6 : AF_INET
@@ -89,11 +91,10 @@ public final class UDPSocket: @unchecked Sendable {
     public func close() { queue.async { [self] in if !closed { closed = true; source.cancel(); continuation.finish() } } }
     private func read() {
         guard !closed else { return }
-        var bytes = [UInt8](repeating: 0, count: 65_536)
         for _ in 0..<128 {
-            let count = Darwin.recv(descriptor, &bytes, bytes.count, 0)
+            let count = receiveBuffer.withUnsafeMutableBytes { Darwin.recv(descriptor, $0.baseAddress, $0.count, 0) }
             if count < 0 { if errno == EAGAIN || errno == EWOULDBLOCK { break }; return }
-            if count > 0, connected { continuation.yield(Data(bytes.prefix(count))) }
+            if count > 0, connected { continuation.yield(Data(receiveBuffer.prefix(count))) }
         }
     }
 }
