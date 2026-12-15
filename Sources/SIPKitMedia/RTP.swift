@@ -60,14 +60,15 @@ public struct RTPJitterBuffer: Sendable {
     public let prefetchPackets: Int
     public let capacity: Int
     private let clockRate: UInt32
-    private var packets: [UInt32: (packet: RTPPacket, samples: Int)] = [:]
+    private typealias BufferedPacket = (packet: RTPPacket, samples: Int, arrival: ContinuousClock.Instant)
+    private var packets: [UInt32: BufferedPacket] = [:]
     private var expected: UInt32?
     private var source: UInt32?
     private var latestSequence: UInt16?
     private var refillAfter: UInt16?
     private var started = false
     private var losses = 0
-    private var discontinuity: (packet: RTPPacket, samples: Int)?
+    private var discontinuity: BufferedPacket?
     public private(set) var lastFrameSamples = 960
     public init(prefetchPackets: Int = 3, capacity: Int = 64, clockRate: UInt32 = 48_000) {
         self.clockRate = clockRate == 8_000 ? 8_000 : 48_000
@@ -75,6 +76,9 @@ public struct RTPJitterBuffer: Sendable {
         self.prefetchPackets = max(1, min(prefetchPackets, 32)); self.capacity = max(32, min(capacity, 512))
     }
     public mutating func insert(_ packet: RTPPacket, frameSamples: Int? = nil) {
+        insert(packet, frameSamples: frameSamples, arrival: .now)
+    }
+    mutating func insert(_ packet: RTPPacket, frameSamples: Int? = nil, arrival: ContinuousClock.Instant) {
         let frameSamples = frameSamples ?? Int(clockRate / 50)
         guard frameSamples > 0, frameSamples <= Int(clockRate) * 120 / 1000 else { return }
         // A new SSRC requires an explicit reset by the session; never mix senders.
@@ -97,7 +101,7 @@ public struct RTPJitterBuffer: Sendable {
                 reset(); source = packet.ssrc; self.expected = prior.packet.timestamp
                 packets[prior.packet.timestamp] = prior
             } else {
-                discontinuity = (packet, frameSamples); return
+                discontinuity = (packet, frameSamples, arrival); return
             }
         } else if distance < 0 {
             guard !started else { return }
@@ -105,7 +109,7 @@ public struct RTPJitterBuffer: Sendable {
         }
         discontinuity = nil
         guard packets.count < capacity || packets[packet.timestamp] != nil else { return }
-        packets[packet.timestamp] = (packet, frameSamples)
+        packets[packet.timestamp] = (packet, frameSamples, arrival)
         if let latestSequence {
             if Int16(bitPattern: packet.sequenceNumber &- latestSequence) > 0 {
                 self.latestSequence = packet.sequenceNumber
@@ -113,6 +117,23 @@ public struct RTPJitterBuffer: Sendable {
         } else {
             latestSequence = packet.sequenceNumber
         }
+    }
+    /// After a scheduler pause, resume at the first fresh packet in RTP timestamp order.
+    /// Return true when the caller must also discard previously decoded samples.
+    mutating func recoverAfterStall(at now: ContinuousClock.Instant, lateness: Duration) -> Bool {
+        // Match the eight 20 ms frames the playback stream can hold.
+        let maximumAge = Duration.milliseconds(160)
+        let cutoff = now - maximumAge
+        if let discontinuity, discontinuity.arrival < cutoff { self.discontinuity = nil }
+        let count = packets.count
+        packets = packets.filter { $0.value.arrival >= cutoff }
+        guard packets.count < count || lateness > maximumAge else { return false }
+        if let expected {
+            self.expected = packets.keys.min { ($0 &- expected) < ($1 &- expected) }
+        }
+        if packets.isEmpty { started = false; refillAfter = latestSequence }
+        losses = 0
+        return true
     }
     public mutating func pop() -> Playout {
         guard let expected else { return .waiting }

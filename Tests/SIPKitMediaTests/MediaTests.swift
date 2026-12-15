@@ -508,3 +508,33 @@ func variableDurationLossConcealsOnlyTheMissingSamples(clock: UInt32) {
     }
     await sender.stop()
 }
+
+@Test func schedulerPausesKeepFreshAudioAndSkipStalePacketsAcrossTimestampWrap() {
+    let now = ContinuousClock.now
+    var jitter = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ index: UInt16) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: index, timestamp: (UInt32.max - 1_000) &+ UInt32(index) * 960,
+                  ssrc: 1, payload: Data([1]))
+    }
+    jitter.insert(packet(0), arrival: now - .milliseconds(110))
+    jitter.insert(packet(1), arrival: now - .milliseconds(90))
+    let briefPause = jitter.recoverAfterStall(at: now, lateness: .milliseconds(100))
+    #expect(!briefPause)
+    #expect(jitter.pop() == .packet(packet(0)))
+
+    let wake = now + .seconds(2)
+    jitter.insert(packet(3), arrival: wake - .milliseconds(40))
+    jitter.insert(packet(2), arrival: wake - .milliseconds(20))
+    let stalePrefix = jitter.recoverAfterStall(at: wake, lateness: .seconds(2))
+    #expect(stalePrefix)
+    #expect(jitter.pop() == .packet(packet(2)))
+    #expect(jitter.pop() == .packet(packet(3)))
+    jitter.insert(packet(4), arrival: wake)
+    let emptyBuffer = jitter.recoverAfterStall(at: wake + .seconds(1), lateness: .seconds(1))
+    #expect(emptyBuffer)
+    jitter.insert(packet(4))
+    jitter.insert(packet(5))
+    #expect(jitter.pop() == .waiting)
+    jitter.insert(packet(6))
+    #expect(jitter.pop() == .packet(packet(5)))
+}
