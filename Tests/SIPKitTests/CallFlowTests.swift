@@ -10,6 +10,8 @@ actor TestTransport: SIPTransport {
     private let info: SIPConnectionInfo
     private var failingStatus: Int?
     private var pausedStatus: Int?
+    private var closing: CheckedContinuation<Void, Never>?
+    private var holdClose = false
     private var heldSend: CheckedContinuation<Void, Never>?
     private(set) var closed = false
     init(info: SIPConnectionInfo = .init(localAddress: "192.0.2.10", localPort: 50610)) {
@@ -31,7 +33,12 @@ actor TestTransport: SIPTransport {
             await withCheckedContinuation { heldSend = $0 }
         }
     }
-    func close() { closed = true; continuation.finish() }
+    func pauseClose() { holdClose = true }
+    func resumeClose() { holdClose = false; closing?.resume(); closing = nil }
+    func close() async {
+        closed = true; continuation.finish()
+        if holdClose { await withCheckedContinuation { closing = $0 } }
+    }
     func inject(_ message: SIPMessage) { continuation.yield(message) }
     var count: Int { sent.count }
     func next(_ index: Int) async throws -> SIPMessage {
@@ -1660,6 +1667,83 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
 }
 
 @Suite(.timeLimit(.minutes(1))) struct DialogTeardownTests {
+    @Test(arguments: [200, 403])
+    func pushRefreshDuringTlsReplacementSharesTheRecoveryResult(_ status: Int) async throws {
+        let first = TestTransport(), next = TestTransport(info: .init(localAddress: "192.0.2.10", localPort: 50611))
+        let transports = TestTransportSequence([first, next])
+        var config = try account(timeout: .seconds(1))
+        config.registrationMode = .legacyTLSContact
+        let client = SIPClient(account: config, transportFactory: { transports.next() })
+        let signIn = Task { try await client.register() }
+        await first.inject(reply(try await first.next(0)))
+        try await signIn.value
+        await first.pauseClose()
+        let recovery = Task { try await client.reconnect(preservingIncomingCalls: true) }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while await !first.closed, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+        try #require(await first.closed)
+        let renewals = (0..<12).map { _ in Task { try await client.register() } }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await next.count == 0)
+        await first.resumeClose()
+        let register = try await next.next(0)
+        #expect(register.method == "REGISTER")
+        #expect(register.values(for: "Contact").count == 2)
+        await next.inject(reply(register, status: status))
+        for operation in renewals + [recovery] {
+            if status == 200 { try await operation.value }
+            else { await #expect(throws: SIPKitError.sipResponse(403, "Test")) { try await operation.value } }
+        }
+        #expect(await client.lastRegistrationStatus == status)
+        #expect(await next.count == 1)
+        await client.disconnect()
+    }
+
+    @Test func routeChangesCannotInterruptAnInFlightSignOut() async throws {
+        let first = TestTransport(), replacement = TestTransport()
+        let transports = TestTransportSequence([first, replacement])
+        let client = try SIPClient(account: account(), transportFactory: { transports.next() })
+        let signIn = Task { try await client.register() }
+        await first.inject(reply(try await first.next(0)))
+        try await signIn.value
+        let removal = Task { try await client.unregister() }
+        let request = try await first.next(1)
+        let recovery = Task { try await client.reconnect() }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await !first.closed)
+        await first.inject(reply(request))
+        try await removal.value
+        try await recovery.value
+        #expect(await client.registrationState == .unregistered)
+        #expect(await replacement.count == 0)
+        await client.disconnect()
+    }
+
+    @Test(arguments: [
+        ("Q.850;cause=16, SIP;cause=200;text=\"Call completed elsewhere\"", true),
+        ("SIP;cause=487;text=\"Cancelled, stopped ringing\", Q.850;cause=200", false),
+        ("Q.850;cause=200", false)
+    ])
+    func cancellationUsesTheSipReasonFromAList(_ reason: String, _ elsewhere: Bool) async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        var cancel = try inDialog("CANCEL", invite: invite, to: #require(invite["To"]), sequence: 42)
+        cancel["Via"] = invite["Via"]
+        cancel["Reason"] = reason
+        await peer.inject(cancel)
+        let ended = try await nextCall(.ended, events: &events)
+        #expect(ended.id == call.id)
+        #expect(ended.endReason == (elsewhere ? .answeredElsewhere : .cancelled))
+        #expect(try await peer.next(2).status == 487)
+        let newID = try await client.dial(SIPURI("sip:200@example.com"), offer: client.audioOffer(port: 41000))
+        #expect(try await peer.next(3)["Call-ID"] == SIPClient.dialogID(for: newID))
+        await client.disconnect()
+    }
+
     @Test(arguments: [false, true])
     func earlyByeAlsoFinishesTheRingingInvite(failByeResponse: Bool) async throws {
         let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })

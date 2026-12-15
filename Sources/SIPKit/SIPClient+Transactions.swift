@@ -239,7 +239,10 @@ extension SIPClient {
                         && Self.topViaBranch(value.invite) == Self.topViaBranch(message)
                 }
                 guard let (id, record) = original, !record.call.outgoing else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }
-                let elsewhere = message.values(for: "Reason").contains { Self.parameter("cause", in: $0) == "200" }
+                let elsewhere = message.values(for: "Reason").flatMap(Self.headerList).contains { reason in
+                    let protocolName = reason.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces)
+                    return protocolName.lowercased() == "sip" && Self.parameter("cause", in: reason) == "200"
+                }
                 await acknowledgeTermination(message, id: id, record: record, reason: elsewhere ? .answeredElsewhere : .cancelled)
             case "BYE":
                 guard let id = matched, var record = dialogs.records[id], record.endedAt == nil else { try await respond(to: message, code: 481, reason: "Call Does Not Exist"); return }

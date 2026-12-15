@@ -87,7 +87,8 @@ public actor SIPClient {
     var registrationContext = RegistrationContext()
     static let unregisterBusy = SIPKitError.invalidState("Cannot unregister while a call is live")
     var retired = false
-    var reconnectOperation: Task<Void, Error>?
+    enum RecoveryResult { case preserved, connected, registered }
+    var reconnectOperation: Task<RecoveryResult, Error>?
     var reconnectOperationID = UUID()
     public private(set) var lastRegistrationStatus = 0
     public private(set) var registrationState: SIPRegistration = .unregistered
@@ -148,6 +149,7 @@ public actor SIPClient {
 
     public func connect() async throws {
         try requireUsableClient()
+        if let reconnectOperation { _ = try await reconnectOperation.value; return }
         try await connectForRegistration()
     }
     func connectForRegistration() async throws {
