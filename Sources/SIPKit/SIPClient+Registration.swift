@@ -104,7 +104,18 @@ extension SIPClient {
 
     /// Pass false to reuse a binding with more than ten seconds remaining.
     public func register(forceRefresh: Bool) async throws {
+        try Task.checkCancellation()
         try requireUsableClient()
+        // A push can request a refresh while recovery is still closing the old TLS lease.
+        // Share its REGISTER (including a refusal), but renew if it only preserved the flow.
+        if let recovery = reconnectOperation {
+            let intent = registrationContext.intent
+            let result = try await recovery.value
+            try Task.checkCancellation()
+            try requireUsableClient()
+            guard registrationContext.intent == intent else { throw CancellationError() }
+            if result == .registered { return }
+        }
         let changed = setRegistrationIntent(true)
         try await changeRegistration(enabled: true, forceRefresh: changed || forceRefresh)
     }
