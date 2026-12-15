@@ -222,3 +222,76 @@ func cancelledDialDuringRegistrationNeverStartsMediaOrSendsInvite() async throws
     #expect(phone.focusedCallID == nil && phone.calls.isEmpty)
     await phone.disconnect()
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func resumingACallHoldsTheOtherCallAndMovesAudioOnlyAfterSuccess() async throws {
+    let wire = PhoneTransport()
+    let account = try SIPPhoneAccount(username: "test", password: "test", domain: "example.com", codec: .pcma)
+    let phone = SIPPhone(account: account, transportFactory: { wire })
+    let first = UUID(), second = UUID()
+    let firstPeer = try RTPAudioSession(), secondPeer = try RTPAudioSession()
+
+    func answer(_ index: Int, _ id: UUID, held: Bool, reject: Bool = false) async throws {
+        let request = try await wire.next(index)
+        try #require(request.method == "INVITE" && request["Call-ID"] == SIPClient.dialogID(for: id))
+        let offer = try SessionDescription(data: request.body)
+        #expect(try AudioSDP.parameters(in: offer).direction == (held ? .sendonly : .sendrecv))
+        let port = id == first ? firstPeer.localPort : secondPeer.localPort
+        let response = try AudioSDP.answer(to: offer, address: "127.0.0.1", port: port)
+        await wire.reply(to: request, status: reject ? 488 : 200, body: reject ? Data() : try response.encoded())
+        #expect(try await wire.next(index + 1).method == "ACK")
+        if !reject {
+            for await event in phone.events {
+                if case .callChanged(let call) = event, call.id == id, call.phase == .active, call.localHeld == held { return }
+            }
+            Issue.record("Call state stream ended during focus change")
+        }
+    }
+
+    let dialFirst = Task { try await phone.call("sip:one@example.com", id: first) }
+    await wire.reply(to: try await wire.next(0))
+    _ = try await dialFirst.value
+    try await answer(1, first, held: false)
+    let dialSecond = Task { try await phone.call("sip:two@example.com", id: second) }
+    try await answer(3, first, held: true)
+    _ = try await dialSecond.value
+    try await answer(5, second, held: false)
+    #expect(phone.focusedCallID == second)
+    let switchBack = Task { try await phone.setHeld(false, callID: first) }
+    try await answer(7, second, held: true)
+    try await answer(9, first, held: false)
+    try await switchBack.value
+    #expect(phone.focusedCallID == first)
+    #expect(phone.calls.filter { !$0.localHeld }.map(\.id) == [first])
+    await #expect(throws: SIPKitError.self) { try await phone.sendDTMF("1", callID: second) }
+
+    let failedSwitch = Task { try await phone.focusCall(second) }
+    try await answer(11, first, held: true)
+    try await answer(13, second, held: false, reject: true)
+    try await answer(15, first, held: false)
+    await #expect(throws: SIPKitError.self) { try await failedSwitch.value }
+    #expect(phone.focusedCallID == first)
+    #expect(phone.calls.filter { !$0.localHeld }.map(\.id) == [first])
+    await phone.disconnect()
+    await firstPeer.stop()
+    await secondPeer.stop()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func aSecondDialCannotDisplaceARingingCallBeforeItCanBeHeld() async throws {
+    let wire = PhoneTransport()
+    let account = try SIPPhoneAccount(username: "test", password: "test", domain: "example.com")
+    let phone = SIPPhone(account: account, transportFactory: { wire })
+    let dial = Task { try await phone.call("sip:one@example.com") }
+    await wire.reply(to: try await wire.next(0))
+    let first = try await dial.value
+    let invite = try await wire.next(1)
+    await wire.reply(to: invite, status: 180)
+    for await event in phone.events {
+        if case .callChanged(let call) = event, call.phase == .ringing { break }
+    }
+    await #expect(throws: SIPKitError.self) { try await phone.call("sip:two@example.com") }
+    #expect(phone.focusedCallID == first)
+    #expect(await wire.sentCount == 2)
+    await phone.disconnect()
+}

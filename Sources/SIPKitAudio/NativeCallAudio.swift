@@ -76,18 +76,25 @@ public final class NativeCallAudio {
         stopAudio()
         let generation = UUID(); self.generation = generation
         do {
-            try engine.inputNode.setVoiceProcessingEnabled(true)
+            if !engine.inputNode.isVoiceProcessingEnabled { try engine.inputNode.setVoiceProcessingEnabled(true) }
             let inputFormat = engine.inputNode.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
                   let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
                                                   channels: 1, interleaved: false) else { throw CallAudioError.invalidFormat }
-            let processor = try CaptureProcessor(input: inputFormat, output: outputFormat, muteState: session.muteState)
+            let processor = try CaptureProcessor(input: inputFormat, output: outputFormat, muteState: session.muteState) { [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.scheduleRestart(reason: "microphone format changed")
+            }
             capture = processor
             engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
-            engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: inputFormat,
+            // Use the live bus format. A headset can change it between the query and installation.
+            engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: nil,
                                         block: CallAudioCallbacks.inputTap(processor: processor))
             installedTap = true
             try engine.start()
+            guard engine.isRunning, engine.inputNode.outputFormat(forBus: 0) == inputFormat else {
+                throw CallAudioError.invalidFormat
+            }
             player.play(); hasStarted = true
             #if os(iOS)
             lastRouteIdentity = Self.routeIdentity(AVAudioSession.sharedInstance())
@@ -153,10 +160,12 @@ public final class NativeCallAudio {
         let changed = currentRoute != lastRouteIdentity
         lastRouteIdentity = currentRoute
         switch reason {
-        case .newDeviceAvailable, .oldDeviceUnavailable:
-            scheduleRestart(reason: "audio device changed")
-        case .routeConfigurationChange where changed:
-            scheduleRestart(reason: "audio route configuration changed")
+        case .newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange:
+            // Delayed notifications from ringing must not reset an already correct route.
+            if changed || !running { scheduleRestart(reason: "audio route changed") }
+        case .override, .categoryChange, .wakeFromSleep:
+            // Respect CallKit's speaker selection if the engine survived the change.
+            if hasStarted && !engine.isRunning { scheduleRestart(reason: "audio engine stopped during route change") }
         default:
             break
         }
@@ -231,18 +240,35 @@ final class CaptureProcessor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "SIPKit.AudioCapture", qos: .userInteractive)
     private let slots = DispatchSemaphore(value: 3)
     private let converter: AVAudioConverter
+    private let input: AVAudioFormat
+    private let onFormatChange: @MainActor @Sendable () -> Void
     private let output: AVAudioFormat
     private let muteState: AudioMuteState
     private var accumulated: [Float] = []
     private let lock = NSLock()
     private var closed = false
-    init(input: AVAudioFormat, output: AVAudioFormat, muteState: AudioMuteState = AudioMuteState()) throws {
+    init(input: AVAudioFormat, output: AVAudioFormat, muteState: AudioMuteState = AudioMuteState(),
+         onFormatChange: @escaping @MainActor @Sendable () -> Void = {}) throws {
         guard let converter = AVAudioConverter(from: input, to: output) else { throw CallAudioError.converterUnavailable }
+        self.input = input; self.onFormatChange = onFormatChange
         self.converter = converter; self.output = output; self.muteState = muteState
         (frames, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(8))
     }
     func submit(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
+        guard buffer.format == input else {
+            // Never feed a stale converter. Coalesce callbacks until a new tap is installed.
+            let notify = lock.withLock {
+                guard !closed else { return false }
+                closed = true
+                return true
+            }
+            if notify {
+                continuation.finish()
+                Task { @MainActor [onFormatChange] in onFormatChange() }
+            }
+            return
+        }
         let muted = muteState.isMuted
         guard slots.wait(timeout: .now()) == .success else { return }
         guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { slots.signal(); return }

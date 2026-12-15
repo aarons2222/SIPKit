@@ -772,3 +772,53 @@ private final class FlowSequence: @unchecked Sendable {
     #expect(discarded.count == 2)
     await current.close()
 }
+
+@Suite(.timeLimit(.minutes(1))) struct ConnectionPoolLifetimeTests {
+    private func handOff(_ account: SIPAccount, on pool: SIPTLSConnectionPool) async throws {
+        let lease = pool.transport(for: account)
+        let handoff = try #require(lease as? any SIPHandoffTransport)
+        _ = try await lease.connect()
+        await handoff.retainForAccountSwitch()
+        await lease.close()
+    }
+
+    @Test func separateSipDomainsBehindOneProxyHaveIndependentFlows() async throws {
+        let first = FlowPeer(), second = FlowPeer(port: 52001)
+        let peers = FlowSequence([first, second])
+        let pool = SIPTLSConnectionPool { _ in peers.next() }
+        let old = try SIPAccount(username: "200", password: "test", domain: "a.example", host: "proxy.example")
+        let new = try SIPAccount(username: "200", password: "test", domain: "b.example", host: "proxy.example")
+        try await handOff(old, on: pool)
+        let lease = pool.transport(for: new)
+        #expect(try await lease.connect().localPort == 52001)
+        #expect(await first.wire.closed)
+        await lease.close()
+    }
+
+    @Test func replaceFlowBeforeForgettingEarlierAccounts() async throws {
+        let first = FlowPeer(), second = FlowPeer(port: 52001)
+        let peers = FlowSequence([first, second])
+        let pool = SIPTLSConnectionPool { _ in peers.next() }
+        for user in 1...32 { try await handOff(flowAccount(String(user)), on: pool) }
+        #expect(await !first.wire.closed)
+        let lease = pool.transport(for: try flowAccount("33"))
+        #expect(try await lease.connect().localPort == 52001)
+        #expect(await first.wire.closed)
+        await lease.close()
+    }
+
+    @Test func releasingThePoolClosesItsIdleTransport() async throws {
+        let peer = FlowPeer()
+        func usePool() async throws {
+            let pool = SIPTLSConnectionPool { _ in peer }
+            try await handOff(flowAccount(), on: pool)
+            #expect(await !peer.wire.closed)
+        }
+        try await usePool()
+        let deadline = ContinuousClock.now + .seconds(1)
+        while await !peer.wire.closed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await peer.wire.closed)
+    }
+}

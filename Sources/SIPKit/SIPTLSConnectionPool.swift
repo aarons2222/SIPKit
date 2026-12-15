@@ -10,6 +10,7 @@ protocol SIPHandoffTransport: SIPOutboundTransport {
 public actor SIPTLSConnectionPool {
     struct Endpoint: Equatable, Sendable {
         let host: String
+        let domain: String
         let port: UInt16
         let keepAlivePolicy: SIPTLSKeepAlivePolicy
     }
@@ -34,14 +35,15 @@ public actor SIPTLSConnectionPool {
         var owner: Owner?
         var retiringOwners: [String: Owner] = [:]
         var finishedHandoffs: [String] = []
-        // Late requests can cross several fast switches on the same connection.
-        var previousUsers: [String] = []
+        // Never evict an identity while late requests can still arrive on this flow.
+        var previousUsers: Set<String> = []
 
+        func canHandOff(to owner: Owner) -> Bool {
+            guard let user = owner.user, previousUsers.count < 32 || previousUsers.contains(user) else { return false }
+            return !retiringOwners.values.contains { $0.user == user }
+        }
         mutating func remember(_ user: String?) {
-            guard let user else { return }
-            previousUsers.removeAll { $0 == user }
-            previousUsers.append(user)
-            if previousUsers.count > 32 { previousUsers.removeFirst() }
+            if let user { previousUsers.insert(user) }
         }
         var connection: SIPConnectionInfo?
         var receiving: Task<Void, Never>?
@@ -77,8 +79,17 @@ public actor SIPTLSConnectionPool {
         self.onDiscardedPreviousAccountInvite = onDiscardedPreviousAccountInvite
     }
 
+    deinit {
+        guard let flow else { return }
+        flow.expiry?.cancel()
+        flow.receiving?.cancel()
+        let transport = flow.transport
+        Task { await transport.close() }
+    }
+
     public nonisolated func transport(for account: SIPAccount) -> any SIPTransport {
-        let endpoint = Endpoint(host: account.host.lowercased(), port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
+        let endpoint = Endpoint(host: account.host.lowercased(), domain: account.identity.host,
+                                port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
         return Lease(pool: self, endpoint: endpoint, user: account.identity.user)
     }
 
@@ -89,8 +100,7 @@ public actor SIPTLSConnectionPool {
 
     private func connect(_ owner: Owner, endpoint: Endpoint) async throws -> SIPConnectionInfo {
         guard flow?.owner == nil else { throw SIPKitError.invalidState("The TLS connection still has an account") }
-        if let flow, flow.endpoint == endpoint, let connection = flow.connection,
-           !flow.retiringOwners.values.contains(where: { $0.user == owner.user }) {
+        if let flow, flow.endpoint == endpoint, let connection = flow.connection, flow.canHandOff(to: owner) {
             flow.expiry?.cancel()
             self.flow?.expiry = nil
             self.flow?.owner = owner
@@ -142,10 +152,8 @@ public actor SIPTLSConnectionPool {
         guard let owner = flow.owner else { return }
         if case .request("INVITE", let target) = message.startLine, target.user != owner.user {
             let recipient = message["To"].flatMap { try? SIPClient.addressURI($0) }?.user
-            let previousUsers = flow.previousUsers + flow.retiringOwners.values.compactMap(\.user)
-            if previousUsers.contains(where: { previous in
-                guard previous != owner.user else { return false }
-                return previous == target.user || previous == recipient
+            if [target.user, recipient].compactMap({ $0 }).contains(where: {
+                $0 != owner.user && flow.previousUsers.contains($0)
             }) {
                 onDiscardedPreviousAccountInvite?()
                 return

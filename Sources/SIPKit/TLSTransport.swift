@@ -64,11 +64,16 @@ public actor TLSSIPTransport: SIPOutboundTransport {
                 opening = pending
                 deadline = Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                    await self?.fail(SIPKitError.timedOut)
+                    await self?.openingTimedOut()
                 }
                 connection.start(queue: queue)
             }
         } onCancel: { [weak self] in Task { await self?.close() } }
+    }
+    private func openingTimedOut() {
+        // The timer may already have woken when the ready callback cancels it.
+        guard opening != nil else { return }
+        fail(SIPKitError.timedOut)
     }
     public func send(_ message: SIPMessage) async throws {
         try await write(message.encoded())
@@ -146,7 +151,7 @@ public actor TLSSIPTransport: SIPOutboundTransport {
         guard !closed else { return }
         switch state {
         case .ready:
-            guard let connection else { return }
+            guard !ready, let connection else { return }
             guard case .hostPort(let address, let port) = connection.currentPath?.localEndpoint else {
                 fail(SIPKitError.transport("No local TLS endpoint")); return
             }
