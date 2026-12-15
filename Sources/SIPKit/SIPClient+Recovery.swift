@@ -63,6 +63,6 @@ extension SIPClient {
     }
     private func expireRecovery(_ id: UUID) {
         guard dialogs.records[id]?.call.phase == .recovering else { return }
-        finish(id, reason: .failure("Connection recovery timed out"))
+        failEstablishedDialog(id, reason: "Connection recovery timed out")
     }
 }
