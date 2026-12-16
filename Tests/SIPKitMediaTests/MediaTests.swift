@@ -538,3 +538,75 @@ func variableDurationLossConcealsOnlyTheMissingSamples(clock: UInt32) {
     jitter.insert(packet(6))
     #expect(jitter.pop() == .packet(packet(5)))
 }
+
+@Test(.timeLimit(.minutes(1))) func aShortNewRTPSourceRetainsItsFirstAudioPacket() async throws {
+    let receiver = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    let remote = try AudioSDP.parameters(in: AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcmu]))
+    try await receiver.start(remote: remote)
+    try await peer.connect(host: "127.0.0.1", port: receiver.localPort)
+    let frames = await receiver.audioFrames()
+    let speech = Task {
+        for await frame in frames where frame.contains(where: { abs($0) > 0.4 }) { return true }
+        return false
+    }
+    // One old packet establishes the first source. Only the first of the three
+    // new packets carries speech. The source changes at sequence rollover.
+    for (source, sequence, timestamp, octet) in [(UInt32(1), UInt16(3), UInt32(0), UInt8(255)),
+                                                 (2, .max, 0, 0), (2, 0, 160, 255), (2, 1, 320, 255)] {
+        let packet = RTPPacket(payloadType: 0, sequenceNumber: sequence, timestamp: timestamp,
+                               ssrc: source, payload: Data(repeating: octet, count: 160))
+        try await peer.send(packet.encoded())
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    await receiver.stop()
+    #expect(await speech.value)
+}
+
+@Test func incompletePrefetchDoesNotReplayOldAudioWhenSpeechResumes() {
+    var jitter = RTPJitterBuffer(prefetchPackets: 2)
+    func packet(_ index: UInt16) -> RTPPacket {
+        RTPPacket(payloadType: 111, sequenceNumber: index, timestamp: UInt32(index) * 960,
+                  ssrc: 1, payload: Data([1]))
+    }
+    let now = ContinuousClock.now
+    jitter.insert(packet(1), arrival: now - .seconds(2))
+    jitter.insert(packet(2), arrival: now)
+    #expect(jitter.pop() == .waiting)
+    jitter.insert(packet(3), arrival: now + .milliseconds(20))
+    #expect(jitter.pop() == .packet(packet(2)))
+}
+
+@Test(.timeLimit(.minutes(1))) func playbackClockSleepsUntilAudioAndRestartsAfterStarvationAndHold() async throws {
+    let receiver = try RTPAudioSession(), peer = try UDPSocket()
+    defer { peer.close() }
+    let media = try AudioSDP.parameters(in: AudioSDP.offer(address: "127.0.0.1", port: peer.localPort, codecs: [.pcma]))
+    try await receiver.start(remote: media)
+    try await peer.connect(host: "127.0.0.1", port: receiver.localPort)
+    #expect(await !receiver.isPlayoutScheduled)
+
+    func sendBurst(_ start: UInt16) async throws {
+        let frames = await receiver.audioFrames()
+        for index in start..<(start + 3) {
+            let packet = RTPPacket(payloadType: 8, sequenceNumber: index, timestamp: UInt32(index) * 160,
+                                   ssrc: 123, payload: Data(repeating: 0x80, count: 160))
+            try await peer.send(packet.encoded())
+        }
+        let first = await frames.first(where: { _ in true })
+        #expect(first?.count == 960)
+    }
+    try await sendBurst(0)
+    let deadline = ContinuousClock.now + .seconds(1)
+    while await receiver.isPlayoutScheduled, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await !receiver.isPlayoutScheduled)
+    try await sendBurst(3)
+    await receiver.setHeld(true)
+    #expect(await !receiver.isPlayoutScheduled)
+    await receiver.setHeld(false)
+    #expect(await !receiver.isPlayoutScheduled)
+    try await sendBurst(6)
+    await receiver.stop()
+    #expect(await !receiver.isPlayoutScheduled)
+}
