@@ -822,3 +822,20 @@ private final class FlowSequence: @unchecked Sendable {
         #expect(await peer.wire.closed)
     }
 }
+
+@Test(.timeLimit(.minutes(1))) func abandoningALiveLeaseReleasesThePoolForTheNextAccount() async throws {
+    let first = FlowPeer(), second = FlowPeer(port: 52001)
+    let peers = FlowSequence([first, second])
+    let pool = SIPTLSConnectionPool { _ in peers.next() }
+    func useLease() async throws {
+        let lease = pool.transport(for: try flowAccount("old"))
+        _ = try await lease.connect()
+    }
+    try await useLease()
+    let deadline = ContinuousClock.now + .seconds(1)
+    while await !first.wire.closed, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(await first.wire.closed)
+    let replacement = pool.transport(for: try flowAccount("new"))
+    #expect(try await replacement.connect().localPort == 52001)
+    await replacement.close()
+}
