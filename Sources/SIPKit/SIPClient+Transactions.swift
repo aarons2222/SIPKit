@@ -22,7 +22,7 @@ extension SIPClient {
     }
     enum InviteACK {
         case sent(SIPMessage)
-        case awaitingLateAnswer(call: UUID, target: SIPURI)
+        case awaitingLateAnswer(call: UUID, target: SIPURI, invite: SIPMessage)
     }
 
     struct Transaction {
@@ -120,7 +120,9 @@ extension SIPClient {
         }
         if case .failure = result, transaction.request.method == "INVITE", let id = transaction.callID,
            let answer = AnswerKey(transaction.request), let dialog = dialogs.records[id] {
-            transactions.acknowledgements[answer] = (.awaitingLateAnswer(call: id, target: dialog.target), .now + .seconds(64))
+            var invite = transaction.request
+            invite.body = Data()
+            transactions.acknowledgements[answer] = (.awaitingLateAnswer(call: id, target: dialog.target, invite: invite), .now + .seconds(64))
         }
         transaction.deadline?.cancel(); transaction.continuation.resume(with: result)
     }
@@ -183,10 +185,10 @@ extension SIPClient {
                     switch saved.ack {
                     case .sent(let ack):
                         try? await sendWithDeadline(ack, over: transport)
-                    case .awaitingLateAnswer(let id, let priorTarget):
+                    case .awaitingLateAnswer(let id, let priorTarget, let invite):
                         if var dialog = dialogs.records[id] {
                             dialog.target = message["Contact"].flatMap { try? Self.addressURI($0) } ?? priorTarget
-                            try? await sendDialogACK(message, dialog: dialog)
+                            try? await sendDialogACK(message, dialog: dialog, invite: invite)
                         }
                     }
                 } else if let dialog = dialogs.records.values.first(where: {

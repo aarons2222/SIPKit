@@ -673,9 +673,54 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(authorized["Proxy-Authorization"]?.contains("nc=00000002") == true)
         #expect(authorized["Proxy-Authorization"] != proxyRetry["Proxy-Authorization"])
         #expect(authorized["Authorization"]?.contains("nc=00000001") == true)
-        await peer.inject(reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
-        #expect(try await peer.next(5).method == "ACK")
+        let answer = reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded())
+        await peer.inject(answer)
+        let ack = try await peer.next(5)
+        #expect(ack.method == "ACK")
+        #expect(ack["Authorization"] == authorized["Authorization"])
+        #expect(ack["Proxy-Authorization"] == authorized["Proxy-Authorization"])
+        await peer.inject(answer)
+        #expect(try await peer.next(6) == ack)
         _ = try await nextCall(.active, events: &events)
+        await client.disconnect()
+    }
+
+    @Test(arguments: [false, true])
+    func authenticatedHoldAcknowledgesTheExactInviteEvenAfterHangup(late: Bool) async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Authorization"] = "Unrelated incoming value"
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 40000))
+        let accepted = try await peer.next(1)
+        await peer.inject(try inDialog("ACK", invite: invite, to: #require(accepted["To"]), sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        let hold = Task { try await client.setHeld(true, callID: call.id) }
+        let initial = try await peer.next(2)
+        await peer.inject(reply(initial, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"proxy\",nonce=\"p\",qop=\"auth\"")]))
+        #expect(try await peer.next(3).method == "ACK")
+        let retry = try await peer.next(4)
+        let credentials = try #require(retry["Proxy-Authorization"])
+        let sdp = try AudioSDP.answer(to: SessionDescription(data: retry.body), address: "192.0.2.20", port: 40002)
+        let answer = reply(retry, body: try sdp.encoded())
+        if late {
+            let end = Task { try await client.hangUp(call.id) }
+            let bye = try await peer.next(5)
+            #expect(bye.method == "BYE" && bye["Proxy-Authorization"] == nil)
+            await peer.inject(reply(bye))
+            try await end.value
+            await #expect(throws: CancellationError.self) { try await hold.value }
+        }
+        await peer.inject(answer)
+        let ack = try await peer.next(late ? 6 : 5)
+        #expect(ack.method == "ACK" && ack.cseq?.number == retry.cseq?.number)
+        #expect(ack["Proxy-Authorization"] == credentials && ack["Authorization"] == nil)
+        if !late { try await hold.value }
+        await peer.inject(answer)
+        #expect(try await peer.next(late ? 7 : 6) == ack)
         await client.disconnect()
     }
 

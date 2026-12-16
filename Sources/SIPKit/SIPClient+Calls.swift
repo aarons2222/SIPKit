@@ -153,7 +153,7 @@ extension SIPClient {
         if !record.call.outgoing, [.incoming, .ringing].contains(record.call.phase) { try await reject(id); return }
         record.call.phase = .ending; dialogs.records[id] = record; emit(.callChanged(record.call))
         finish(id, reason: .local)
-        let response = try await requestInDialog("BYE", id: id, allowEnded: true)
+        let (_, response) = try await requestInDialog("BYE", id: id, allowEnded: true)
         guard let status = response.status, (200...299).contains(status) || status == 481 else {
             throw Self.responseError(response)
         }
@@ -214,11 +214,11 @@ extension SIPClient {
         defer { if dialogs.records[id]?.negotiationGeneration == token { dialogs.records[id]?.offerPending = false; dialogs.records[id]?.negotiationGeneration = nil } }
         var accepted = false
         do {
-            let response = try await requestInDialog("INVITE", id: id, description: description)
+            let (invite, response) = try await requestInDialog("INVITE", id: id, description: description)
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
             accepted = true
             guard let current = dialogs.records[id] else { throw CancellationError() }
-            try await sendDialogACK(response, dialog: current)
+            try await sendDialogACK(response, dialog: current, invite: invite)
             let remote = try Self.sdp(in: response)
             let media = try AudioSDP.validateAnswer(remote, to: description, codecs: account.codecs)
             let timer = try SessionTimer.confirmed(by: response)
@@ -286,7 +286,7 @@ extension SIPClient {
                 let early = dialog.earlyAnswers[key.remoteTag]
                 dialog.earlyAnswers.removeAll()
                 dialog.established = true; dialogs.records[id] = dialog
-                try await sendDialogACK(response, dialog: dialog)
+                try await sendDialogACK(response, dialog: dialog, invite: request)
                 guard dialogs.records[id]?.endedAt == nil else { return }
                 let remote: SessionDescription
                 if response.body.isEmpty, let early { remote = early }
@@ -314,9 +314,11 @@ extension SIPClient {
         }
     }
 
+    typealias Exchange = (request: SIPMessage, response: SIPMessage)
+
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,
-                                 allowEnded: Bool = false) async throws -> SIPMessage {
-        let response = try await authenticatedRequest(method, callID: id) {
+                                 allowEnded: Bool = false) async throws -> Exchange {
+        let exchange = try await authenticatedRequest(method, callID: id) {
             guard var record = dialogs.records[id], record.endedAt == nil || allowEnded else { throw SIPKitError.invalidState("Dialog ended") }
             record.localCSeq &+= 1; dialogs.records[id] = record
             var request = try dialogRequest(method, record: record, cseq: record.localCSeq)
@@ -327,13 +329,13 @@ extension SIPClient {
             if let description { request.body = try description.encoded(); request["Content-Type"] = "application/sdp" }
             return request
         }
-        if let contact = response["Contact"], SessionTimer.methods.contains(method),
-           let status = response.status, (200...299).contains(status) {
+        if let contact = exchange.response["Contact"], SessionTimer.methods.contains(method),
+           let status = exchange.response.status, (200...299).contains(status) {
             dialogs.records[id]?.target = try Self.addressURI(contact)
         }
-        return response
+        return exchange
     }
-    func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> SIPMessage {
+    func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> Exchange {
         var credentials = DigestCredentials()
         var retryMinimum: UInt32?
         for attempt in 0..<4 {
@@ -355,7 +357,7 @@ extension SIPClient {
                 retryMinimum = minimum
                 continue
             }
-            return response
+            return (request, response)
         }
         throw SIPKitError.authentication("In-dialog challenge limit exceeded")
     }
@@ -363,9 +365,15 @@ extension SIPClient {
         try makeRequest(method, uri: record.target, callID: record.call.dialogID, cseq: cseq,
                         from: record.localHeader, to: record.remoteHeader, routes: record.routes)
     }
-    func sendDialogACK(_ response: SIPMessage, dialog: Dialog) async throws {
+    func sendDialogACK(_ response: SIPMessage, dialog: Dialog, invite: SIPMessage) async throws {
         guard let key = AnswerKey(response), let sequence = response.cseq, let transport else { throw SIPKitError.invalidState("No ACK dialog") }
-        let ack = try dialogRequest("ACK", record: dialog, cseq: sequence.number)
+        var ack = try dialogRequest("ACK", record: dialog, cseq: sequence.number)
+        // RFC 3261 §22.1 requires the exact credentials of this INVITE, including
+        // proxy challenges. A re-INVITE may have different credentials from call setup.
+        ack.headers += invite.headers.filter {
+            let name = SIPHeader.canonical($0.name)
+            return name == "authorization" || name == "proxy-authorization"
+        }
         transactions.acknowledgements[key] = (.sent(ack), .now + .seconds(64))
         try await sendWithDeadline(ack, over: transport)
     }
@@ -595,7 +603,7 @@ extension SIPClient {
         }
         let response: SIPMessage
         do {
-            response = try await requestInDialog("UPDATE", id: id)
+            response = try await requestInDialog("UPDATE", id: id).response
         } catch SIPKitError.timedOut {
             expireSession(id, token: token)
             return
@@ -663,7 +671,7 @@ extension SIPClient {
         let fork = try answeredDialog(original, response: response)
         guard let sequence = response.cseq?.number else { return }
         let generation = connectionGeneration
-        try? await sendDialogACK(response, dialog: fork)
+        try? await sendDialogACK(response, dialog: fork, invite: original.invite)
         Task {
             var cseq = sequence
             _ = try? await authenticatedRequest("BYE", callID: nil) {
