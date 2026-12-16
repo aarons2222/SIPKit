@@ -67,11 +67,15 @@ public struct SIPHeader: Equatable, Sendable {
     public var name: String
     public var value: String
     public init(_ name: String, _ value: String) { self.name = name; self.value = value }
+    private static let compactNames = [
+        "v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact",
+        "l": "content-length", "c": "content-type", "k": "supported", "s": "subject",
+        "x": "session-expires", "o": "event"
+    ]
     static func canonical(_ name: String) -> String {
         let lower = name.lowercased()
-        return ["v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact",
-                "l": "content-length", "c": "content-type", "k": "supported", "s": "subject",
-                "x": "session-expires", "o": "event"][lower] ?? lower
+        guard lower.utf8.count == 1 else { return lower }
+        return compactNames[lower] ?? lower
     }
 }
 
@@ -88,12 +92,17 @@ public struct SIPMessage: Equatable, Sendable {
         self.startLine = startLine; self.headers = headers; self.body = body
     }
     public func values(for name: String) -> [String] {
-        headers.filter { SIPHeader.canonical($0.name) == SIPHeader.canonical(name) }.map(\.value)
+        let key = SIPHeader.canonical(name)
+        return headers.compactMap { SIPHeader.canonical($0.name) == key ? $0.value : nil }
     }
     public subscript(_ name: String) -> String? {
-        get { values(for: name).first }
+        get {
+            let key = SIPHeader.canonical(name)
+            return headers.first { SIPHeader.canonical($0.name) == key }?.value
+        }
         set {
-            headers.removeAll { SIPHeader.canonical($0.name) == SIPHeader.canonical(name) }
+            let key = SIPHeader.canonical(name)
+            headers.removeAll { SIPHeader.canonical($0.name) == key }
             if let newValue { headers.append(SIPHeader(name, newValue)) }
         }
     }

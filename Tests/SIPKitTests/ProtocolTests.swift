@@ -125,3 +125,18 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     offer.attributes.append("recvonly")
     #expect(throws: SIPKitError.self) { try AudioSDP.parameters(in: offer) }
 }
+
+@Test func compactAndLongHeaderNamesPreserveOrderingAcrossMutations() {
+    var message = SIPMessage(.response(status: 200, reason: "OK"), headers: [
+        .init("V", "first"), .init("via", "second"), .init("X-Trace", "original"), .init("x", "300")
+    ])
+    #expect(message["Via"] == "first")
+    #expect(message.values(for: "v") == ["first", "second"])
+    #expect(message["SESSION-EXPIRES"] == "300")
+    message["VIA"] = "replacement"
+    #expect(message.values(for: "V") == ["replacement"])
+    message["Session-Expires"] = nil
+    #expect(message["x"] == nil && message["x-trace"] == "original")
+    message.headers[0].name = "m"
+    #expect(message["Contact"] == "original" && message["X-Trace"] == nil)
+}
