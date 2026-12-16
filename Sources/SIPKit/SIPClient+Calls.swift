@@ -632,6 +632,11 @@ extension SIPClient {
     }
     func finish(_ id: UUID, reason: SIPCallEndReason) {
         guard var record = dialogs.records[id], record.endedAt == nil else { return }
+        // A lost connection can leave a provisional response in the cache, or a failed
+        // answer can leave none. A retry of that transaction must never ring a second time.
+        if !record.call.outgoing, !record.established || (record.call.phase == .connecting && record.answerResponse == nil) {
+            cacheTerminatedInvite(record)
+        }
         record.ringingDeadline?.cancel(); record.ringingDeadline = nil
         record.answerTimer?.cancel(); record.answerTimer = nil; record.endedAt = .now
         record.recoveryDeadline?.cancel(); record.recoveryDeadline = nil
