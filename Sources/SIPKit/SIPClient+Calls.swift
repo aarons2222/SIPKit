@@ -217,7 +217,18 @@ extension SIPClient {
             let (invite, response) = try await requestInDialog("INVITE", id: id, description: description)
             guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
             accepted = true
-            guard let current = dialogs.records[id] else { throw CancellationError() }
+            guard var current = dialogs.records[id] else { throw CancellationError() }
+            if let contact = response["Contact"] {
+                do {
+                    current.target = try Self.addressURI(contact)
+                    dialogs.records[id]?.target = current.target
+                } catch {
+                    // The peer committed its offer change. Acknowledge on the last usable
+                    // route before tearing down a dialog we can no longer safely refresh.
+                    try? await sendDialogACK(response, dialog: current, invite: invite)
+                    throw error
+                }
+            }
             try await sendDialogACK(response, dialog: current, invite: invite)
             let remote = try Self.sdp(in: response)
             let media = try AudioSDP.validateAnswer(remote, to: description, codecs: account.codecs)
@@ -318,7 +329,7 @@ extension SIPClient {
 
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,
                                  allowEnded: Bool = false) async throws -> Exchange {
-        let exchange = try await authenticatedRequest(method, callID: id) {
+        try await authenticatedRequest(method, callID: id) {
             guard var record = dialogs.records[id], record.endedAt == nil || allowEnded else { throw SIPKitError.invalidState("Dialog ended") }
             record.localCSeq &+= 1; dialogs.records[id] = record
             var request = try dialogRequest(method, record: record, cseq: record.localCSeq)
@@ -329,11 +340,6 @@ extension SIPClient {
             if let description { request.body = try description.encoded(); request["Content-Type"] = "application/sdp" }
             return request
         }
-        if let contact = exchange.response["Contact"], SessionTimer.methods.contains(method),
-           let status = exchange.response.status, (200...299).contains(status) {
-            dialogs.records[id]?.target = try Self.addressURI(contact)
-        }
-        return exchange
     }
     func authenticatedRequest(_ method: String, callID: UUID?, make: () throws -> SIPMessage) async throws -> Exchange {
         var credentials = DigestCredentials()
@@ -615,6 +621,7 @@ extension SIPClient {
         }
         do {
             let timer = try SessionTimer.confirmed(by: response)
+            if let contact = response["Contact"] { dialogs.records[id]?.target = try Self.addressURI(contact) }
             dialogs.records[id]?.offerPending = false
             if response["Allow"] != nil { dialogs.records[id]?.peerAllowsUpdate = SessionTimer.allowsUpdate(response) }
             setSessionTimer(timer, id: id)

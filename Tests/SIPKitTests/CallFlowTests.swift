@@ -1954,3 +1954,32 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         await client.disconnect()
     }
 }
+
+@Test(.timeLimit(.minutes(1))) func unusableTargetOnAcceptedHoldGetsAcknowledgedAndClosedOnTheLastRoute() async throws {
+    let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+    try await client.connect()
+    var events = client.events.makeAsyncIterator()
+    let offer = try await client.audioOffer(port: 41000)
+    let id = try await client.dial(SIPURI("sip:200@example.com"), offer: offer)
+    let invite = try await peer.next(0)
+    let answer = try AudioSDP.answer(to: offer, address: "192.0.2.20", port: 42000)
+    await peer.inject(reply(invite, body: try answer.encoded()))
+    let initialACK = try await peer.next(1)
+    _ = try await nextCall(.active, events: &events)
+    let hold = Task { try await client.setHeld(true, callID: id) }
+    let update = try await peer.next(2)
+    let held = try AudioSDP.answer(to: SessionDescription(data: update.body), address: "192.0.2.20", port: 42000)
+    var accepted = reply(update, body: try held.encoded())
+    accepted["Contact"] = "<sip:200@>"
+    await peer.inject(accepted)
+    await #expect(throws: SIPKitError.self) { try await hold.value }
+    try #require(await client.calls.isEmpty)
+    let ack = try await peer.next(3)
+    #expect(ack.startLine == initialACK.startLine && ack.cseq?.number == update.cseq?.number)
+    let bye = try await peer.next(4)
+    #expect(bye.method == "BYE" && bye["Call-ID"] == invite["Call-ID"])
+    await peer.inject(reply(bye))
+    await peer.inject(accepted)
+    #expect(try await peer.next(5) == ack)
+    await client.disconnect()
+}
