@@ -1856,3 +1856,56 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
     #expect(await client.negotiatedCodec(for: call.id) == .pcma)
     await client.disconnect()
 }
+
+@Suite(.timeLimit(.minutes(1))) struct IncomingRetryTests {
+    @Test func retransmittingAnInviteAfterAFailedAnswerCannotRingAgain() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        let answer = try await client.audioAnswer(call.id, port: 41000)
+        await peer.failNextResponse(200)
+        await #expect(throws: SIPKitError.self) { try await client.answer(call.id, description: answer) }
+        let attempted = try await peer.next(1)
+        #expect(try await nextCall(.failed, events: &events).id == call.id)
+        await peer.inject(invite)
+        let final = try await peer.next(2)
+        #expect(final.status == 487)
+        #expect(final["To"] == attempted["To"])
+        #expect(await client.calls.isEmpty)
+        await peer.inject(invite)
+        #expect(try await peer.next(3) == final)
+        await client.disconnect()
+    }
+
+    @Test func reconnectCannotReplayRingingAfterTheIncomingCallWasLost() async throws {
+        let first = TestTransport(), second = TestTransport()
+        let transports = TestTransportSequence([first, second])
+        let client = try SIPClient(account: account(), transportFactory: { transports.next() })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await first.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.ring(call.id)
+        let ringing = try await first.next(1)
+        let reconnect = Task { try await client.reconnect() }
+        await second.inject(reply(try await second.next(0)))
+        try await reconnect.value
+        #expect(try await nextCall(.failed, events: &events).id == call.id)
+        await second.inject(invite)
+        let response = try await second.next(1)
+        #expect(response.status == 487 && response["To"] == ringing["To"])
+        #expect(await client.calls.isEmpty)
+        // A new transaction with a higher CSeq is a fresh attempt.
+        var retry = invite
+        retry["Via"] = "SIP/2.0/TLS 192.0.2.20:5061;branch=z9hG4bK-retry"
+        retry["CSeq"] = "43 INVITE"
+        await second.inject(retry)
+        #expect(try await second.next(2).status == 100)
+        #expect(try await nextCall(.incoming, events: &events).id != call.id)
+        await client.disconnect()
+    }
+}

@@ -337,18 +337,29 @@ extension SIPClient {
         return Int(exactly: newCount)
     }
 
-    @discardableResult
-    func respond(to request: SIPMessage, code: Int, reason: String, to: String? = nil,
-                         description: SessionDescription? = nil, unsupported: [String] = [],
-                         headers: [SIPHeader] = []) async throws -> SIPMessage {
+    private func baseResponse(to request: SIPMessage, code: Int, reason: String, to: String?) -> SIPMessage {
         var response = SIPMessage(.response(status: code, reason: reason))
         response.headers = request.headers.filter { ["via", "from", "to", "call-id", "cseq", "record-route"].contains(SIPHeader.canonical($0.name)) }
         if let to { response["To"] = to }
         else if code > 100, let address = response["To"], Self.parameter("tag", in: address) == nil {
             response["To"] = address + ";tag=" + UUID().uuidString
         }
-        if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
         response["User-Agent"] = account.userAgent; response["Allow"] = allowedMethods
+        return response
+    }
+
+    func cacheTerminatedInvite(_ record: Dialog) {
+        guard let key = Self.transactionKey(record.invite) else { return }
+        let response = baseResponse(to: record.invite, code: 487, reason: "Request Terminated", to: record.localHeader)
+        transactions.serverCache[key] = CachedResponse(message: response, expires: .now + .seconds(64))
+    }
+
+    @discardableResult
+    func respond(to request: SIPMessage, code: Int, reason: String, to: String? = nil,
+                         description: SessionDescription? = nil, unsupported: [String] = [],
+                         headers: [SIPHeader] = []) async throws -> SIPMessage {
+        var response = baseResponse(to: request, code: code, reason: reason, to: to)
+        if !unsupported.isEmpty { response["Unsupported"] = unsupported.joined(separator: ", ") }
         if (200...299).contains(code), let method = request.method, SessionTimer.methods.contains(method) {
             response["Contact"] = try contact()
             response["Supported"] = "timer"
