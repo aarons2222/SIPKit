@@ -76,7 +76,7 @@ extension SIPClient {
     }
 
     private func fetchRegistrationBindings() async throws -> [UInt32?] {
-        let response = try await authenticatedRequest("REGISTER", callID: nil) {
+        let (_, response) = try await authenticatedRequest("REGISTER", callID: nil) {
             registrationContext.cseq += 1
             var request = try makeRequest("REGISTER", uri: account.registrar, callID: registrationContext.id,
                                           cseq: registrationContext.cseq, from: "<\(account.identity)>;tag=\(registrationContext.tag)",

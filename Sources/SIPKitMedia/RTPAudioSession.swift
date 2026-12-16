@@ -20,7 +20,7 @@ public actor RTPAudioSession {
     private var lastSentAt: TimeInterval = 0
     private var lastSR: (ssrc: UInt32, middle: UInt32, arrivedAt: TimeInterval)?
     private var remoteSSRC: UInt32?
-    private var candidateSource: (ssrc: UInt32, sequence: UInt16)?
+    private var candidateSource: (packet: RTPPacket, samples: Int, arrival: ContinuousClock.Instant, uptime: TimeInterval)?
     private let cname = UUID().uuidString + "@sipkit.invalid"
     private var stopped = false
     private var starting = false
@@ -60,6 +60,7 @@ public actor RTPAudioSession {
         starting = true; mediaGeneration = UUID(); defer { starting = false }
         // Disable both send paths until the RTP and RTCP destinations are committed together.
         self.remote = nil
+        resetPlayout()
         if !["0.0.0.0", "::"].contains(remote.address) {
             try await socket.connect(host: remote.address, port: remote.port)
             guard !stopped else { throw CancellationError() }
@@ -74,22 +75,10 @@ public actor RTPAudioSession {
             sentPackets = 0; sentOctets = 0
         }
         jitter = RTPJitterBuffer(clockRate: remote.codec.clockRate)
-        self.remote = remote; jitter.reset(); decodedSamples.removeAll(keepingCapacity: true); nextMarker = true
+        self.remote = remote; nextMarker = true
         statistics = RTPReceptionStatistics(clockRate: remote.codec.clockRate); lastSR = nil; remoteSSRC = nil; candidateSource = nil
         if receiveTask == nil { receiveTask = Task { [weak self, socket] in
             for await data in socket.datagrams { guard !Task.isCancelled else { break }; await self?.receive(data) }
-        } }
-        if playoutTask == nil { playoutTask = Task { [weak self] in
-            let clock = ContinuousClock(); var deadline = clock.now
-            while !Task.isCancelled {
-                deadline += .milliseconds(20)
-                do { try await clock.sleep(until: deadline) } catch { break }
-                let now = clock.now
-                let lateness = deadline.duration(to: now)
-                let stalled = lateness > .milliseconds(80)
-                if stalled { deadline = now }
-                await self?.playout(at: now, afterStall: stalled ? lateness : nil)
-            }
         } }
         if controlTask == nil { controlTask = Task { [weak self, controlSocket] in
             for await data in controlSocket.datagrams { guard !Task.isCancelled else { break }; await self?.receiveControl(data) }
@@ -215,15 +204,15 @@ public actor RTPAudioSession {
     public func stop() async {
         guard !stopped else { return }
         stopped = true; mediaGeneration = UUID()
-        receiveTask?.cancel(); receiveTask = nil; playoutTask?.cancel(); playoutTask = nil
+        receiveTask?.cancel(); receiveTask = nil; resetPlayout()
         controlTask?.cancel(); controlTask = nil; reportTask?.cancel(); reportTask = nil
         await sendControl(bye: true)
         controlSocket.close()
         socket.close(); for subscriber in subscribers.values { subscriber.finish() }; subscribers.removeAll()
-        remote = nil; jitter.reset()
+        remote = nil
     }
     private func receive(_ data: Data) {
-        guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly,
+        guard !held, !stopped, let remote, remote.direction == .sendrecv || remote.direction == .sendonly,
               let packet = try? RTPPacket(data: data) else { return }
         if packet.payloadType == remote.telephoneEventPayloadType {
             if remoteSSRC == packet.ssrc, packet.payload.count >= 4 {
@@ -232,23 +221,57 @@ public actor RTPAudioSession {
             return
         }
         guard packet.payloadType == remote.payloadType, let samples = try? codec.packetSamples(packet.payload) else { return }
+        let arrival = ContinuousClock.now, uptime = ProcessInfo.processInfo.systemUptime
         if let remoteSSRC, remoteSSRC != packet.ssrc {
-            guard let candidate = candidateSource, candidate.ssrc == packet.ssrc,
-                  candidate.sequence &+ 1 == packet.sequenceNumber else {
-                candidateSource = (packet.ssrc, packet.sequenceNumber); return
+            guard let candidate = candidateSource, candidate.packet.ssrc == packet.ssrc,
+                  candidate.packet.sequenceNumber &+ 1 == packet.sequenceNumber,
+                  candidate.arrival.duration(to: arrival) <= .milliseconds(160) else {
+                candidateSource = (packet, samples, arrival, uptime); return
             }
             // A PBX may replace its media source during a transfer without changing
             // the SDP endpoint. Require two consecutive packets before switching.
             guard let replacement = try? RTPVoiceCodec(codec: remote.codec, configuration: codecConfiguration) else { return }
             codec = replacement; resetPlayout(); statistics = RTPReceptionStatistics(clockRate: remote.codec.clockRate); lastSR = nil
+            // Keep the first packet of the confirmed source, including its original arrival time.
+            statistics.receive(candidate.packet, arrival: candidate.uptime)
+            jitter.insert(candidate.packet, frameSamples: candidate.samples, arrival: candidate.arrival)
         }
         remoteSSRC = packet.ssrc; candidateSource = nil
-        statistics.receive(packet, arrival: ProcessInfo.processInfo.systemUptime)
-        jitter.insert(packet, frameSamples: samples)
+        statistics.receive(packet, arrival: uptime)
+        jitter.insert(packet, frameSamples: samples, arrival: arrival)
+        schedulePlayoutIfReady()
     }
-    private func resetPlayout() { jitter.reset(); decodedSamples.removeAll(keepingCapacity: true) }
+
+    var isPlayoutScheduled: Bool { playoutTask != nil }
+
+    private func schedulePlayoutIfReady() {
+        // No 20 ms wakeups while held, waiting for initial RTP or starved after silence.
+        guard !isPlayoutScheduled, jitter.readyForPlayout else { return }
+        playoutTask = Task { [weak self] in
+            let clock = ContinuousClock(); var deadline = clock.now
+            while !Task.isCancelled {
+                deadline += .milliseconds(20)
+                do { try await clock.sleep(until: deadline) } catch { break }
+                let now = clock.now
+                let lateness = deadline.duration(to: now)
+                let stalled = lateness > .milliseconds(80)
+                if stalled { deadline = now }
+                await self?.playout(at: now, afterStall: stalled ? lateness : nil)
+            }
+        }
+    }
+    private func resetPlayout() {
+        playoutTask?.cancel(); playoutTask = nil; candidateSource = nil
+        jitter.reset(); decodedSamples.removeAll(keepingCapacity: true)
+    }
     private func playout(at now: ContinuousClock.Instant, afterStall lateness: Duration?) {
-        guard !held, let remote, remote.direction == .sendrecv || remote.direction == .sendonly else { return }
+        guard !Task.isCancelled, !stopped, !held, let remote,
+              remote.direction == .sendrecv || remote.direction == .sendonly else { return }
+        defer {
+            if !jitter.readyForPlayout && decodedSamples.isEmpty {
+                playoutTask?.cancel(); playoutTask = nil
+            }
+        }
         if let lateness, jitter.recoverAfterStall(at: now, lateness: lateness) {
             decodedSamples.removeAll(keepingCapacity: true)
         }

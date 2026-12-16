@@ -673,9 +673,54 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
         #expect(authorized["Proxy-Authorization"]?.contains("nc=00000002") == true)
         #expect(authorized["Proxy-Authorization"] != proxyRetry["Proxy-Authorization"])
         #expect(authorized["Authorization"]?.contains("nc=00000001") == true)
-        await peer.inject(reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded()))
-        #expect(try await peer.next(5).method == "ACK")
+        let answer = reply(authorized, body: try OpusSDP.offer(address: "192.0.2.20", port: 40002).encoded())
+        await peer.inject(answer)
+        let ack = try await peer.next(5)
+        #expect(ack.method == "ACK")
+        #expect(ack["Authorization"] == authorized["Authorization"])
+        #expect(ack["Proxy-Authorization"] == authorized["Proxy-Authorization"])
+        await peer.inject(answer)
+        #expect(try await peer.next(6) == ack)
         _ = try await nextCall(.active, events: &events)
+        await client.disconnect()
+    }
+
+    @Test(arguments: [false, true])
+    func authenticatedHoldAcknowledgesTheExactInviteEvenAfterHangup(late: Bool) async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        var events = client.events.makeAsyncIterator()
+        try await client.connect()
+        var invite = try incoming()
+        invite["Authorization"] = "Unrelated incoming value"
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.answer(call.id, description: client.audioAnswer(call.id, port: 40000))
+        let accepted = try await peer.next(1)
+        await peer.inject(try inDialog("ACK", invite: invite, to: #require(accepted["To"]), sequence: 42))
+        _ = try await nextCall(.active, events: &events)
+        let hold = Task { try await client.setHeld(true, callID: call.id) }
+        let initial = try await peer.next(2)
+        await peer.inject(reply(initial, status: 407, extra: [.init("Proxy-Authenticate", "Digest realm=\"proxy\",nonce=\"p\",qop=\"auth\"")]))
+        #expect(try await peer.next(3).method == "ACK")
+        let retry = try await peer.next(4)
+        let credentials = try #require(retry["Proxy-Authorization"])
+        let sdp = try AudioSDP.answer(to: SessionDescription(data: retry.body), address: "192.0.2.20", port: 40002)
+        let answer = reply(retry, body: try sdp.encoded())
+        if late {
+            let end = Task { try await client.hangUp(call.id) }
+            let bye = try await peer.next(5)
+            #expect(bye.method == "BYE" && bye["Proxy-Authorization"] == nil)
+            await peer.inject(reply(bye))
+            try await end.value
+            await #expect(throws: CancellationError.self) { try await hold.value }
+        }
+        await peer.inject(answer)
+        let ack = try await peer.next(late ? 6 : 5)
+        #expect(ack.method == "ACK" && ack.cseq?.number == retry.cseq?.number)
+        #expect(ack["Proxy-Authorization"] == credentials && ack["Authorization"] == nil)
+        if !late { try await hold.value }
+        await peer.inject(answer)
+        #expect(try await peer.next(late ? 7 : 6) == ack)
         await client.disconnect()
     }
 
@@ -1854,5 +1899,87 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
     #expect(restored.remoteInvite?.sequence == 43)
     #expect(restored.remoteInvite?.headers == [SIPHeader("Remote-Party-ID", "<sip:original@example.com>;party=calling")])
     #expect(await client.negotiatedCodec(for: call.id) == .pcma)
+    await client.disconnect()
+}
+
+@Suite(.timeLimit(.minutes(1))) struct IncomingRetryTests {
+    @Test func retransmittingAnInviteAfterAFailedAnswerCannotRingAgain() async throws {
+        let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await peer.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        let answer = try await client.audioAnswer(call.id, port: 41000)
+        await peer.failNextResponse(200)
+        await #expect(throws: SIPKitError.self) { try await client.answer(call.id, description: answer) }
+        let attempted = try await peer.next(1)
+        #expect(try await nextCall(.failed, events: &events).id == call.id)
+        await peer.inject(invite)
+        let final = try await peer.next(2)
+        #expect(final.status == 487)
+        #expect(final["To"] == attempted["To"])
+        #expect(await client.calls.isEmpty)
+        await peer.inject(invite)
+        #expect(try await peer.next(3) == final)
+        await client.disconnect()
+    }
+
+    @Test func reconnectCannotReplayRingingAfterTheIncomingCallWasLost() async throws {
+        let first = TestTransport(), second = TestTransport()
+        let transports = TestTransportSequence([first, second])
+        let client = try SIPClient(account: account(), transportFactory: { transports.next() })
+        try await client.connect()
+        var events = client.events.makeAsyncIterator()
+        let invite = try incoming()
+        await first.inject(invite)
+        let call = try await nextCall(.incoming, events: &events)
+        try await client.ring(call.id)
+        let ringing = try await first.next(1)
+        let reconnect = Task { try await client.reconnect() }
+        await second.inject(reply(try await second.next(0)))
+        try await reconnect.value
+        #expect(try await nextCall(.failed, events: &events).id == call.id)
+        await second.inject(invite)
+        let response = try await second.next(1)
+        #expect(response.status == 487 && response["To"] == ringing["To"])
+        #expect(await client.calls.isEmpty)
+        // A new transaction with a higher CSeq is a fresh attempt.
+        var retry = invite
+        retry["Via"] = "SIP/2.0/TLS 192.0.2.20:5061;branch=z9hG4bK-retry"
+        retry["CSeq"] = "43 INVITE"
+        await second.inject(retry)
+        #expect(try await second.next(2).status == 100)
+        #expect(try await nextCall(.incoming, events: &events).id != call.id)
+        await client.disconnect()
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func unusableTargetOnAcceptedHoldGetsAcknowledgedAndClosedOnTheLastRoute() async throws {
+    let peer = TestTransport(), client = try SIPClient(account: account(), transportFactory: { peer })
+    try await client.connect()
+    var events = client.events.makeAsyncIterator()
+    let offer = try await client.audioOffer(port: 41000)
+    let id = try await client.dial(SIPURI("sip:200@example.com"), offer: offer)
+    let invite = try await peer.next(0)
+    let answer = try AudioSDP.answer(to: offer, address: "192.0.2.20", port: 42000)
+    await peer.inject(reply(invite, body: try answer.encoded()))
+    let initialACK = try await peer.next(1)
+    _ = try await nextCall(.active, events: &events)
+    let hold = Task { try await client.setHeld(true, callID: id) }
+    let update = try await peer.next(2)
+    let held = try AudioSDP.answer(to: SessionDescription(data: update.body), address: "192.0.2.20", port: 42000)
+    var accepted = reply(update, body: try held.encoded())
+    accepted["Contact"] = "<sip:200@>"
+    await peer.inject(accepted)
+    await #expect(throws: SIPKitError.self) { try await hold.value }
+    try #require(await client.calls.isEmpty)
+    let ack = try await peer.next(3)
+    #expect(ack.startLine == initialACK.startLine && ack.cseq?.number == update.cseq?.number)
+    let bye = try await peer.next(4)
+    #expect(bye.method == "BYE" && bye["Call-ID"] == invite["Call-ID"])
+    await peer.inject(reply(bye))
+    await peer.inject(accepted)
+    #expect(try await peer.next(5) == ack)
     await client.disconnect()
 }

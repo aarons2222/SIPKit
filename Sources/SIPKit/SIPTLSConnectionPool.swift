@@ -293,6 +293,7 @@ public actor SIPTLSConnectionPool {
         let endpoint: Endpoint
         let owner: Owner
         var used = false
+        var closed = false
 
         init(pool: SIPTLSConnectionPool, endpoint: Endpoint, user: String?) {
             self.pool = pool
@@ -317,9 +318,17 @@ public actor SIPTLSConnectionPool {
         }
         func retainForAccountSwitch() async { await pool.retain(owner: owner.id) }
         func close() async {
-            used = true
+            guard !closed else { return }
+            closed = true; used = true
             await pool.release(owner: owner.id)
             owner.messages.finish()
+        }
+        deinit {
+            guard !closed, used else { return }
+            // A caller can drop its transport without explicitly closing it. Release
+            // only this lease, even if another account already owns the flow.
+            let pool = pool, id = owner.id
+            Task { await pool.release(owner: id) }
         }
     }
 }
