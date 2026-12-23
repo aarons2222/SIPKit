@@ -1,0 +1,2 @@
+module SIPKitPlatform { header "platform.h" export * }
+module OpusControl { header "../../Sources/OpusControl/include/OpusControl.h" export * }

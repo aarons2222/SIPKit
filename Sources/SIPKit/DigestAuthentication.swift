@@ -1,4 +1,8 @@
+#if os(Android)
+import SIPKitPlatform
+#else
 import CryptoKit
+#endif
 import Foundation
 
 /// Outstanding proxy and server challenges for one request's retries. Every retry
@@ -49,16 +53,24 @@ public struct DigestChallenge: Sendable, Equatable {
             throw SIPKitError.authentication("Unsupported Digest algorithm")
         }
         guard qop.isEmpty || qop.contains("auth") else { throw SIPKitError.authentication("Digest qop=auth is required") }
-        func hash(_ value: String) -> String {
+        func hash(_ value: String) throws -> String {
             let data = Data(value.utf8)
+            #if os(Android)
+            let sha = normalized.hasPrefix("SHA-256")
+            var bytes = [UInt8](repeating: 0, count: sha ? 32 : 16)
+            guard data.withUnsafeBytes({ sk_digest(sha ? 1 : 0, $0.baseAddress, Int32($0.count), &bytes) }) == 1 else {
+                throw SIPKitError.authentication("Digest provider unavailable")
+            }
+            #else
             let bytes = normalized.hasPrefix("SHA-256") ? Array(SHA256.hash(data: data)) : Array(Insecure.MD5.hash(data: data))
+            #endif
             return bytes.map { String(format: "%02x", $0) }.joined()
         }
         let nc = String(format: "%08x", nonceCount)
-        var a1 = hash("\(username):\(realm):\(password)")
-        if normalized.hasSuffix("-SESS") { a1 = hash("\(a1):\(nonce):\(cnonce)") }
-        let a2 = hash("\(method):\(uri)")
-        let response = qop.isEmpty ? hash("\(a1):\(nonce):\(a2)") : hash("\(a1):\(nonce):\(nc):\(cnonce):auth:\(a2)")
+        var a1 = try hash("\(username):\(realm):\(password)")
+        if normalized.hasSuffix("-SESS") { a1 = try hash("\(a1):\(nonce):\(cnonce)") }
+        let a2 = try hash("\(method):\(uri)")
+        let response = try qop.isEmpty ? hash("\(a1):\(nonce):\(a2)") : hash("\(a1):\(nonce):\(nc):\(cnonce):auth:\(a2)")
         func quoted(_ value: String) throws -> String {
             guard !SIPMessage.containsLineBreakOrNull(value) else {
                 throw SIPKitError.authentication("Invalid Digest value")

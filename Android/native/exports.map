@@ -1,0 +1,7 @@
+{
+    global:
+        JNI_OnLoad;
+        Java_com_sipkit_android_Platform_command;
+        Java_com_sipkit_android_Platform_capture;
+    local: *;
+};

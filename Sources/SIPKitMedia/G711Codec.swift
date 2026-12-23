@@ -1,4 +1,6 @@
+#if canImport(Accelerate)
 import Accelerate
+#endif
 import Foundation
 import SIPKit
 
@@ -99,7 +101,13 @@ private enum G711Resampler {
         // The first output ends at sample 5, so it needs 90 samples of the previous frame.
         let input = history + samples
         var output = [Float](repeating: 0, count: samples.count / 6)
+        #if canImport(Accelerate)
         vDSP_desamp(input, 6, decimationFilter, &output, vDSP_Length(output.count), 96)
+        #else
+        for index in output.indices {
+            for tap in decimationFilter.indices { output[index] += input[index * 6 + tap] * decimationFilter[tap] }
+        }
+        #endif
         history = Array(input.suffix(history.count))
         return output
     }
@@ -111,7 +119,13 @@ private enum G711Resampler {
             guard let base = buffer.baseAddress else { return }
             // Each phase writes one lane of the interleaved 48 kHz output.
             for phase in 0..<6 {
+                #if canImport(Accelerate)
                 vDSP_conv(input, 1, phases[phase], 1, base + phase, 6, vDSP_Length(samples.count), 16)
+                #else
+                for index in samples.indices {
+                    for tap in phases[phase].indices { base[index * 6 + phase] += input[index + tap] * phases[phase][tap] }
+                }
+                #endif
             }
         }
         history = Array(input.suffix(history.count))

@@ -325,6 +325,28 @@ extension SIPClient {
         }
     }
 
+    /// Send PBX feature codes one confirmed INFO transaction at a time.
+    public func sendInfoDTMF(_ digits: String, callID id: UUID) async throws {
+        guard (1...64).contains(digits.utf8.count), digits.allSatisfy({ "0123456789*#ABCD".contains($0) }) else {
+            throw SIPKitError.invalidState("Invalid keypad sequence")
+        }
+        for digit in digits {
+            try Task.checkCancellation()
+            let (_, response) = try await authenticatedRequest("INFO", callID: id) {
+                guard var record = dialogs.records[id], record.call.phase == .active, !record.call.localHeld else {
+                    throw SIPKitError.invalidState("No active call for keypad")
+                }
+                record.localCSeq &+= 1
+                dialogs.records[id] = record
+                var request = try dialogRequest("INFO", record: record, cseq: record.localCSeq)
+                request["Content-Type"] = "application/dtmf-relay"
+                request.body = Data("Signal=\(digit)\r\nDuration=250\r\n".utf8)
+                return request
+            }
+            guard let status = response.status, (200...299).contains(status) else { throw Self.responseError(response) }
+        }
+    }
+
     typealias Exchange = (request: SIPMessage, response: SIPMessage)
 
     private func requestInDialog(_ method: String, id: UUID, description: SessionDescription? = nil,

@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(Network)
 import Network
+#else
+import Android
+#endif
 
 /// A transport that can maintain an RFC 5626 connection to the registrar.
 /// Ordinary SIP transports continue to use Contact-based registration.
@@ -26,10 +30,12 @@ enum RegistrationIdentity {
         let staging = directory.appendingPathComponent(id.uuidString)
         defer { try? manager.removeItem(at: staging) }
         try Data(id.uuidString.utf8).write(to: staging, options: .withoutOverwriting)
+        #if !os(Android)
         var attributes = URLResourceValues()
         attributes.isExcludedFromBackup = true
         var file = staging
         try file.setResourceValues(attributes)
+        #endif
         do { try manager.linkItem(at: staging, to: destination) }
         catch CocoaError.fileWriteFileExists { return try read() }
         return id
@@ -55,9 +61,14 @@ struct RegistrationEndpoint: Equatable {
         var host = address
         if let received = SIPClient.parameter("received", in: first) {
             let literal = received.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            #if os(Android)
+            guard Self.octets(literal) != nil else { return nil }
+            host = literal
+            #else
             if let ip = IPv4Address(literal) { host = ip.debugDescription }
             else if let ip = IPv6Address(literal) { host = ip.debugDescription }
             else { return nil }
+            #endif
         }
         var mappedPort = port
         if let rport = SIPClient.parameter("rport", in: first) {
@@ -77,15 +88,32 @@ struct RegistrationEndpoint: Equatable {
         return true
     }
 
+    #if os(Android)
+    private static func octets(_ literal: String) -> [UInt8]? {
+        guard !literal.utf8.contains(0) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if inet_pton(AF_INET, literal, &bytes) == 1 { return Array(bytes.prefix(4)) }
+        return inet_pton(AF_INET6, literal, &bytes) == 1 ? bytes : nil
+    }
+    #endif
+
     private static func isPrivate(_ address: String) -> Bool {
-        if let ip = IPv4Address(address) {
-            let b = Array(ip.rawValue)
-            return b[0] == 10 || b[0] == 127 || (b[0] == 172 && (16...31).contains(b[1])) ||
-                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+        #if os(Android)
+        guard let b = octets(address) else { return false }
+        if b.count == 16 {
+            return (b.prefix(15).allSatisfy { $0 == 0 } && b[15] == 1) ||
+                (b[0] == 0xfe && b[1] & 0xc0 == 0x80) || (b[0] & 0xfe == 0xfc)
         }
-        guard let ip = IPv6Address(address) else { return false }
+        #else
+        if let ip = IPv6Address(address) {
+            let b = Array(ip.rawValue)
+            return ip.isLoopback || ip.isLinkLocal || (b[0] & 0xfe == 0xfc)
+        }
+        guard let ip = IPv4Address(address) else { return false }
         let b = Array(ip.rawValue)
-        return ip.isLoopback || ip.isLinkLocal || (b[0] & 0xfe == 0xfc)
+        #endif
+        return b[0] == 10 || b[0] == 127 || (b[0] == 172 && (16...31).contains(b[1])) ||
+                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
     }
 }
 

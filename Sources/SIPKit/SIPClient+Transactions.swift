@@ -29,6 +29,8 @@ extension SIPClient {
         let request: SIPMessage
         let continuation: CheckedContinuation<SIPMessage, Error>
         var deadline: Task<Void, Never>?
+        var retransmit: Task<Void, Never>?
+        var provisional = false
         var deadlineID = UUID()
         let callID: UUID?
     }
@@ -124,12 +126,32 @@ extension SIPClient {
             invite.body = Data()
             transactions.acknowledgements[answer] = (.awaitingLateAnswer(call: id, target: dialog.target, invite: invite), .now + .seconds(64))
         }
+        transaction.retransmit?.cancel()
         transaction.deadline?.cancel(); transaction.continuation.resume(with: result)
     }
     private func writeTransaction(_ key: String, generation: UUID) async {
         guard connectionGeneration == generation, let request = transactions.pending[key]?.request, let transport else { return }
         do { try await sendWithDeadline(request, over: transport) }
-        catch { complete(key, result: .failure(error)) }
+        catch { complete(key, result: .failure(error)); return }
+        guard connectionInfo?.isDatagram == true, transactions.pending[key] != nil else { return }
+        // RFC 3261 timers A and E. The existing transaction deadline bounds both.
+        transactions.pending[key]?.retransmit = Task { [weak self] in
+            var delay = 500
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let next = await self?.retryDatagram(key, generation: generation, delay: delay) else { return }
+                delay = next
+            }
+        }
+    }
+    private func retryDatagram(_ key: String, generation: UUID, delay: Int) async -> Int? {
+        guard !Task.isCancelled, generation == connectionGeneration, let transport,
+              let current = transactions.pending[key] else { return nil }
+        let invite = current.request.method == "INVITE"
+        if invite && current.provisional { return nil }
+        do { try await sendWithDeadline(current.request, over: transport) }
+        catch { complete(key, result: .failure(error)); return nil }
+        return invite ? min(32_000, delay * 2) : (current.provisional ? 4_000 : min(4_000, delay * 2))
     }
     func failTransactions(_ error: Error) {
         for key in Array(transactions.pending.keys) { complete(key, result: .failure(error)) }
@@ -145,6 +167,7 @@ extension SIPClient {
                 if let remoteTag = Self.parameter("tag", in: transaction.request["To"] ?? ""),
                    Self.parameter("tag", in: message["To"] ?? "") != remoteTag { return }
                 if status < 200 {
+                    transactions.pending[key]?.provisional = true
                     if let id = transaction.callID, transaction.request.method == "INVITE" {
                         if dialogs.records[id]?.receivedProvisional == false, dialogs.records[id]?.established == false {
                             setDeadline(for: key, after: account.inviteRingingTimeout)

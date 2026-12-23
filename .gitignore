@@ -2,3 +2,8 @@
 .swiftpm/
 .DS_Store
 test-account.local.json
+/Android/.gradle/
+/Android/**/build/
+/Android/.kotlin/
+/Android/local.properties
+/Android/.idea/

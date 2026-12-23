@@ -1,8 +1,10 @@
-import AVFAudio
 import Foundation
 import SIPKit
+#if !os(Android)
+import AVFAudio
 import SIPKitAudio
 import SIPKitCallKit
+#endif
 import SIPKitMedia
 
 public typealias SIPPhoneAccount = SIPAccount
@@ -12,13 +14,20 @@ public typealias SIPPhoneEvent = SIPEvent
 
 /// A ready-to-integrate phone endpoint. Owns signalling and one media session per
 /// call. The application owns its CXProvider, PushKit reports and account secrets.
+#if os(Android)
+@PhoneActor
+#else
 @MainActor
+#endif
 public final class SIPPhone {
     public let events: AsyncStream<SIPPhoneEvent>
     public private(set) var calls: [SIPPhoneCall] = []
     public private(set) var focusedCallID: UUID?
     public var onAudioError: ((any Error) -> Void)?
     private let client: SIPClient
+    private let useInfoDTMF: Bool
+    public var registrationCallID: String { get async { await client.registrationCallID } }
+    public var lastRegistrationStatus: Int { get async { await client.lastRegistrationStatus } }
     private let continuation: AsyncStream<SIPPhoneEvent>.Continuation
     private var observer: Task<Void, Never>?
     private var media: [UUID: RTPAudioSession] = [:]
@@ -36,11 +45,12 @@ public final class SIPPhone {
     #if os(iOS)
     private let audio = CallKitAudioController()
     #else
-    private let audio = NativeCallAudio()
+    let audio = NativeCallAudio()
     private var macAudioSession: RTPAudioSession?
     #endif
 
     public init(account: SIPPhoneAccount, transportFactory: (@Sendable () -> any SIPTransport)? = nil) {
+        useInfoDTMF = account.useInfoDTMF
         client = SIPClient(account: account, transportFactory: transportFactory)
         (events, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(256))
         audio.onAudioError = { [weak self] error in self?.onAudioError?(error) }
@@ -70,6 +80,10 @@ public final class SIPPhone {
 
     /// Places a call and returns its stable handle. Ringing/answer/end arrive on events.
     @discardableResult public func call(_ destination: String, id: UUID = UUID()) async throws -> UUID {
+        try await call(destination, id: id, initiallyMuted: false)
+    }
+    /// Apply mute before any media can be sent, including on a consultation call.
+    @discardableResult public func call(_ destination: String, id: UUID = UUID(), initiallyMuted: Bool) async throws -> UUID {
         guard !callSetupActive, !focusChanging else { throw SIPKitError.invalidState("Another call operation is in progress") }
         try Task.checkCancellation()
         callSetupActive = true; defer { finishCallSetup() }
@@ -81,7 +95,8 @@ public final class SIPPhone {
         let heldPrevious = try await holdPrevious(except: id)
         do {
             try Task.checkCancellation()
-            let session = try RTPAudioSession(ipv6: true); media[id] = session
+            let session = try RTPAudioSession(ipv6: true, initiallyMuted: initiallyMuted)
+            media[id] = session
             let offer = try await client.audioOffer(port: session.localPort)
             focusedCallID = id
             if heldPrevious, let previous { pendingFocusRestore = (id, previous) }
@@ -152,7 +167,8 @@ public final class SIPPhone {
         let task = Task {
             _ = await previous?.result
             try Task.checkCancellation()
-            try await session.sendDTMFSequence(digits)
+            if useInfoDTMF { try await client.sendInfoDTMF(digits, callID: id) }
+            else { try await session.sendDTMFSequence(digits) }
         }
         keypad[id, default: []].append((token, task))
         defer {
@@ -217,6 +233,9 @@ public final class SIPPhone {
         let sessions = Array(media.values); media.removeAll(); ready.removeAll(); mutedCalls.removeAll(); calls = []
         await client.disconnect()
         for session in sessions { await session.stop() }
+    }
+    public func packetCounts(for id: UUID) async -> (sent: UInt32, received: UInt32)? {
+        await media[id]?.packetCounts
     }
     public func negotiatedCodec(for id: UUID) async -> SIPPhoneCodec? {
         await client.negotiatedCodec(for: id)
@@ -336,9 +355,14 @@ public final class SIPPhone {
         if case .dropped = continuation.yield(event) { eventsClosed = true; await disconnect(); continuation.finish() }
     }
     private func refreshAudio() {
+        #if os(Android)
+        let audiblePhases: Set<SIPCallPhase> = [.active]
+        #else
+        let audiblePhases: Set<SIPCallPhase> = [.ringing, .connecting, .active]
+        #endif
         let selected = focusedCallID.flatMap { id -> RTPAudioSession? in
             guard ready.contains(id), calls.contains(where: {
-                $0.id == id && !$0.localHeld && [.ringing, .connecting, .active].contains($0.phase)
+                $0.id == id && !$0.localHeld && audiblePhases.contains($0.phase)
             }) else { return nil }
             return media[id]
         }

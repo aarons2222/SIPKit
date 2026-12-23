@@ -112,7 +112,8 @@ struct RTPReceptionStatistics: Sendable {
     private let clockRate: Double
     init(clockRate: UInt32 = 48_000) { self.clockRate = Double(clockRate) }
     private(set) var ssrc: UInt32?
-    private var base: UInt32 = 0, highest: UInt32 = 0, received: UInt32 = 0
+    private var base: UInt32 = 0, highest: UInt32 = 0
+    private(set) var received: UInt32 = 0
     private var previousExpected: UInt32 = 0, previousReceived: UInt32 = 0
     // Each extended sequence has a unique slot within the reordering window.
     // Recording a packet never needs to rebuild the entire history.

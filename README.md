@@ -1,20 +1,22 @@
 # SIPKit
 
-Build a SIP softphone for iOS or macOS in Swift. **SIPKitPhone** registers an account with your PBX, makes and receives voice calls, and handles audio. It supports Opus and G.711, keypad tones (DTMF), mute, hold and switching between two calls.
+Build a SIP softphone for iOS and macOS in Swift or [Android in Kotlin](Android/README.md). **SIPKitPhone** registers an account with your PBX, makes and receives voice calls, and handles audio. It supports Opus and G.711, keypad tones (DTMF), mute, hold and switching between two calls.
 
-[Install](#install) · [Make a call](#make-a-call) · [Receive a call](#receive-a-call) · [Test your PBX](CONTRIBUTING.md#test-with-a-pbx-and-iphone) · [Changelog](CHANGELOG.md)
+[Apple setup](#install) · [Android setup](Android/README.md) · [Make a call](#make-a-call) · [Receive a call](#receive-a-call) · [Test your PBX](CONTRIBUTING.md#test-with-a-pbx-and-iphone) · [Changelog](CHANGELOG.md)
 
 | Requirement | Details |
 | --- | --- |
-| Toolchain | Swift 6 or later, with Xcode |
-| Platforms | iOS 18+ or macOS 14+ on Apple silicon |
-| Signalling | SIP over TLS, port 5061 by default, with a system-trusted certificate |
+| Apple toolchain | Swift 6 or later, with Xcode |
+| Platforms | iOS 18+, macOS 14+ on Apple silicon, or Android API 26+ on arm64-v8a and x86_64 |
+| Signalling | SIP over TLS, port 5061 by default, with a system-trusted certificate. Android also supports explicit unencrypted UDP |
 | Audio | Opus, PCMU or PCMA over RTP/AVP, with a separate UDP port for RTCP |
 
 > [!IMPORTANT]
 > TLS protects SIP signalling. **Voice traffic is unencrypted.** SIPKit does not implement SRTP, ICE or TURN. Your PBX must be able to reach the advertised media address, directly or through a media relay.
 
 ## Install
+
+For Android, use the [Kotlin library and setup guide](Android/README.md). The AAR bundles the Swift signalling, media and phone modules. Both platforms use the same SIP state machine, codecs and call identifiers. The steps below cover Swift Package Manager on Apple platforms.
 
 In Xcode, choose **File → Add Package Dependencies**, paste the URL below, select **Branch** and enter `main`. Add the **SIPKitPhone** product to your app target.
 
@@ -113,6 +115,10 @@ An answered incoming call moves from `.connecting` to `.active` when the peer ac
 See the [SIPKitPhone guide](Sources/SIPKitPhone/SIPKitPhone.docc/SIPKitPhone.md) for delegate methods, network recovery and lower-level integration.
 
 ## Configure your account
+
+**Keypad.** RTP telephone events are the default. For a PBX that expects SIP INFO, set `account.useInfoDTMF = true` before creating the phone. Each digit sends a separate `application/dtmf-relay` request with a 250 ms duration. Check your PBX before sending transfer feature codes.
+
+**Diagnostics.** Use `await phone.registrationCallID` and `await phone.lastRegistrationStatus` to correlate registration failures. `await phone.packetCounts(for: id)` reports sent and received RTP packets for the current media sources. These counters may reset after a network change.
 
 **Codecs.** The default order is Opus, PCMU, PCMA. Pass `codec: .pcma` to require a single codec, or set `account.codecs` before constructing `SIPPhone(account:)` for a custom order. Check the result with `await phone.negotiatedCodec(for: call.id)`.
 
