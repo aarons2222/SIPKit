@@ -356,11 +356,13 @@ extension SIPClient {
         return Double(max(5, min(requested, expires - 5)))
     }
 
-    var transportOffersOutbound: Bool { transport is any SIPOutboundTransport && !registrationContext.outboundRejected }
+    var transportOffersOutbound: Bool {
+        connectionInfo?.isDatagram != true && transport is any SIPOutboundTransport && !registrationContext.outboundRejected
+    }
     private var offersOutbound: Bool { account.registrationMode == .automatic && transportOffersOutbound }
 
     private func registrationContact() throws -> RegistrationContact {
-        if account.registrationMode == .legacyTLSContact {
+        if account.registrationMode == .legacyTLSContact, connectionInfo?.isDatagram != true {
             guard let info = connectionInfo, let user = account.identity.user else {
                 throw SIPKitError.invalidState("No contact address")
             }
@@ -478,7 +480,12 @@ extension SIPClient {
                 guard retries <= 3 else { throw Self.responseError(response) }
                 if status == 401 || status == 407 {
                     let proxy = status == 407
-                    challenges[proxy ? "Proxy-Authorization" : "Authorization"] = try Self.challenge(from: response, proxy: proxy)
+                    let header = proxy ? "Proxy-Authorization" : "Authorization"
+                    let challenge = try Self.challenge(from: response, proxy: proxy)
+                    // Replaying the same rejected credentials risks locking the account.
+                    // A changed nonce, a stale challenge or a separate proxy can still retry.
+                    if !challenge.stale, challenges[header] == challenge { throw Self.responseError(response) }
+                    challenges[header] = challenge
                     continue
                 }
                 if desired > 0, status == 423, let minimum = response["Min-Expires"].flatMap(Int.init),

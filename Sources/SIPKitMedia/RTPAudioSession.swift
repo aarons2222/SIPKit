@@ -16,6 +16,8 @@ public actor RTPAudioSession {
     private var reportTask: Task<Void, Never>?
     private var statistics = RTPReceptionStatistics()
     private var sentPackets: UInt32 = 0, sentOctets: UInt32 = 0
+    /// Counts for the current RTP sources. A media restart may reset either counter.
+    public var packetCounts: (sent: UInt32, received: UInt32) { (sentPackets, statistics.received) }
     private var lastSentTimestamp: UInt32 = 0
     private var lastSentAt: TimeInterval = 0
     private var lastSR: (ssrc: UInt32, middle: UInt32, arrivedAt: TimeInterval)?

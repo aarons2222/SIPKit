@@ -1983,3 +1983,35 @@ private func nextMedia(_ id: UUID, events: inout AsyncStream<SIPEvent>.Iterator)
     #expect(try await peer.next(5) == ack)
     await client.disconnect()
 }
+
+@Test(.timeLimit(.minutes(1))) func datagramRegistrationRetransmitsAndRejectsSecureTargets() async throws {
+    let peer = TestTransport(info: .init(localAddress: "192.0.2.10", localPort: 50610, isDatagram: true))
+    let client = try SIPClient(account: account(), transportFactory: { peer })
+    let registration = Task { try await client.register() }
+    let first = try await peer.next(0)
+    #expect(first["Via"]?.hasPrefix("SIP/2.0/UDP ") == true)
+    #expect(first["Via"]?.contains(";alias") == false)
+    #expect(first["Contact"]?.contains(";transport=udp") == true)
+    #expect(try await peer.next(1) == first)
+    await peer.inject(reply(first, extra: [.init("Contact", try #require(first["Contact"])), .init("Expires", "300")]))
+    try await registration.value
+    let offer = try await client.audioOffer(port: 40000)
+    await #expect(throws: SIPKitError.self) { try await client.dial(SIPURI("sips:200@example.com"), offer: offer) }
+    await client.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func registrationHandlesFreshNonceButStopsOnRepeatedRejection() async throws {
+    let peer = TestTransport()
+    let client = try SIPClient(account: account(), transportFactory: { peer })
+    let registration = Task { try await client.register() }
+    for (index, nonce) in ["first", "second", "second"].enumerated() {
+        let request = try await peer.next(index)
+        if index > 0 { #expect(request["Authorization"] != nil) }
+        let challenge = SIPHeader("WWW-Authenticate", "Digest realm=\"test\", nonce=\"\(nonce)\", qop=\"auth\"")
+        await peer.inject(reply(request, status: 401, extra: [challenge]))
+    }
+    do { try await registration.value; Issue.record("Expected a terminal registration failure") }
+    catch SIPKitError.sipResponse(let status, _) { #expect(status == 401) }
+    #expect(await peer.count == 3)
+    await client.disconnect()
+}

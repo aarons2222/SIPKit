@@ -27,6 +27,8 @@ public struct SIPAccount: Sendable, CustomStringConvertible, CustomDebugStringCo
     /// Supports PBX extension headers (X-*) and Remote-Party-ID. Values may contain caller data.
     public var observedInviteHeaders: Set<String> = []
     public var tlsKeepAlivePolicy: SIPTLSKeepAlivePolicy = .requirePong
+    /// Set for PBXs using SIP INFO instead of negotiated RTP telephone events.
+    public var useInfoDTMF = false
     public var transactionTimeout: Duration = .seconds(32)
     /// Maximum time to wait for an incoming answer or a final response after provisional progress.
     public var inviteRingingTimeout: Duration = .seconds(180)
@@ -109,6 +111,8 @@ public actor SIPClient {
     enum RecoveryResult { case preserved, connected, registered }
     var reconnectOperation: Task<RecoveryResult, Error>?
     var reconnectOperationID = UUID()
+    /// Locally generated Call-ID for correlating a registration with registrar logs.
+    public var registrationCallID: String { registrationContext.id }
     public private(set) var lastRegistrationStatus = 0
     public private(set) var registrationState: SIPRegistration = .unregistered
     var connectionGeneration = UUID()
@@ -131,7 +135,11 @@ public actor SIPClient {
         self.account = account
         self.sessionTimerSleep = sessionTimerSleep
         self.transportFactory = transportFactory ?? {
+            #if os(Android)
+            AndroidTransport(host: account.host, port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
+            #else
             TLSSIPTransport(host: account.host, port: account.port, keepAlivePolicy: account.tlsKeepAlivePolicy)
+            #endif
         }
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(256))
     }
@@ -229,6 +237,9 @@ public actor SIPClient {
     func makeRequest(_ method: String, uri: SIPURI, callID: String, cseq: UInt32, from: String, to: String,
                              routes: [SIPURI] = []) throws -> SIPMessage {
         guard let info = connectionInfo else { throw SIPKitError.invalidState("No TLS connection") }
+        if info.isDatagram && (uri.isSecure || routes.contains(where: \.isSecure)) {
+            throw SIPKitError.invalidURI("SIPS requires TLS")
+        }
         let via = viaEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
         var target = uri, routeSet = routes
         if let first = routes.first, !first.isLooseRoute {
@@ -236,7 +247,7 @@ public actor SIPClient {
             routeSet.append(uri)
         }
         var request = SIPMessage(.request(method: method, uri: target), headers: [
-            .init("Via", "SIP/2.0/TLS \(via.sentBy);branch=z9hG4bK\(UUID().uuidString);rport;alias"),
+            .init("Via", "SIP/2.0/\(info.isDatagram ? "UDP" : "TLS") \(via.sentBy);branch=z9hG4bK\(UUID().uuidString);rport\(info.isDatagram ? "" : ";alias")"),
             .init("Max-Forwards", "70"), .init("From", from), .init("To", to), .init("Call-ID", callID),
             .init("CSeq", "\(cseq) \(method)"), .init("Contact", try contact()), .init("User-Agent", account.userAgent),
             .init("Allow", allowedMethods)
@@ -249,7 +260,7 @@ public actor SIPClient {
         guard let info = connectionInfo, let user = account.identity.user else { throw SIPKitError.invalidState("No contact address") }
         let endpoint = contactEndpoint ?? RegistrationEndpoint(address: info.localAddress, port: info.localPort)
         let ob = transportOffersOutbound ? ";ob" : ""
-        return "<sip:\(user)@\(endpoint.sentBy);transport=tls\(ob)>"
+        return "<sip:\(user)@\(endpoint.sentBy);transport=\(info.isDatagram ? "udp" : "tls")\(ob)>"
     }
     func requireEventStream() throws {
         guard !eventsClosed else { throw SIPKitError.invalidState("The SIP event stream overflowed. Create a new client.") }

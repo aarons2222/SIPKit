@@ -140,3 +140,16 @@ func digestMatchesIndependentVectors(_ algorithm: String, _ expected: String) th
     message.headers[0].name = "m"
     #expect(message["Contact"] == "original" && message["X-Trace"] == nil)
 }
+
+@Test func datagramUsesPacketBoundaryOnlyWhenLengthIsAbsent() throws {
+    let start = "SIP/2.0 200 OK\r\n"
+    let withoutLength = Data((start + "\r\nhéllo").utf8)
+    #expect(try SIPMessage.datagram(withoutLength).body == Data("héllo".utf8))
+    let padded = Data((start + "l: 2\r\n\r\nokpadding").utf8)
+    #expect(try SIPMessage.datagram(padded).body == Data("ok".utf8))
+    for invalid in ["l: 3\r\n\r\nno", "Content-Length: 2\r\nl: 2\r\n\r\nno", "l: -1\r\n\r\n"] {
+        #expect(throws: SIPKitError.self) { try SIPMessage.datagram(Data((start + invalid).utf8)) }
+    }
+    var stream = SIPStreamDecoder()
+    #expect(throws: SIPKitError.self) { try stream.append(withoutLength) }
+}

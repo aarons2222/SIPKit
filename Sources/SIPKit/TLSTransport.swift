@@ -1,12 +1,17 @@
 import Foundation
+#if canImport(Network)
 import Network
 import Security
+#endif
 
 public struct SIPConnectionInfo: Sendable, Equatable {
     public let localAddress: String
     public let localPort: UInt16
     public let remoteAddress: String?
-    public init(localAddress: String, localPort: UInt16, remoteAddress: String? = nil) {
+    /// Datagram transports need transaction retransmissions and UDP Via/Contact headers.
+    public let isDatagram: Bool
+    public init(localAddress: String, localPort: UInt16, remoteAddress: String? = nil, isDatagram: Bool = false) {
+        self.isDatagram = isDatagram
         self.localAddress = localAddress; self.localPort = localPort; self.remoteAddress = remoteAddress
     }
 }
@@ -25,6 +30,7 @@ public enum SIPTLSKeepAlivePolicy: Equatable, Sendable {
     case sendOnly
 }
 
+#if canImport(Network)
 /// System-trusted TLS only. No certificate-verification bypass is exposed.
 public actor TLSSIPTransport: SIPOutboundTransport {
     public nonisolated let messages: AsyncThrowingStream<SIPMessage, Error>
@@ -196,3 +202,4 @@ public actor TLSSIPTransport: SIPOutboundTransport {
         continuation.finish(throwing: error); close()
     }
 }
+#endif

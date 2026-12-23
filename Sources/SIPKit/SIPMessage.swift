@@ -142,7 +142,19 @@ public struct SIPMessage: Equatable, Sendable {
         text.utf8.contains { $0 == 13 || $0 == 10 || $0 == 0 }
     }
 
-    static func parseHead(_ data: Data) throws -> (SIPMessage, Int) {
+    /// UDP packet boundaries delimit the body when Content-Length is absent.
+    static func datagram(_ bytes: Data) throws -> SIPMessage {
+        guard bytes.count <= 65_507, let split = bytes.range(of: Data([13, 10, 13, 10])) else {
+            throw SIPKitError.invalidMessage("Incomplete SIP datagram")
+        }
+        let body = bytes[split.upperBound...]
+        var (message, length) = try parseHead(Data(bytes[..<split.lowerBound]), datagramBodyLength: body.count)
+        guard length <= body.count else { throw SIPKitError.invalidMessage("Truncated SIP datagram") }
+        message.body = Data(body.prefix(length))
+        return message
+    }
+
+    static func parseHead(_ data: Data, datagramBodyLength: Int? = nil) throws -> (SIPMessage, Int) {
         guard let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
             throw SIPKitError.invalidMessage("Invalid header encoding")
         }
@@ -179,6 +191,7 @@ public struct SIPMessage: Equatable, Sendable {
         }
         let message = SIPMessage(start, headers: headers)
         let lengths = message.values(for: "Content-Length")
+        if lengths.isEmpty, let datagramBodyLength { return (message, datagramBodyLength) }
         guard lengths.count == 1, !lengths[0].isEmpty, lengths[0].utf8.allSatisfy({ (48...57).contains($0) }),
               let length = Int(lengths[0]), length <= SIPStreamDecoder.maximumBodyBytes else {
             throw SIPKitError.invalidMessage("A single bounded Content-Length is required on TLS")

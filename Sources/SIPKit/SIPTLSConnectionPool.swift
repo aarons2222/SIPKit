@@ -56,7 +56,11 @@ public actor SIPTLSConnectionPool {
     private var flow: Flow?
 
     public init() {
+        #if os(Android)
+        makeTransport = { AndroidTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        #else
         makeTransport = { TLSSIPTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        #endif
         onDiscardedPreviousAccountInvite = nil
     }
 
@@ -69,7 +73,11 @@ public actor SIPTLSConnectionPool {
     }
 
     private init(onDiscardedPreviousAccountInvite: @escaping @Sendable () -> Void) {
+        #if os(Android)
+        makeTransport = { AndroidTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        #else
         makeTransport = { TLSSIPTransport(host: $0.host, port: $0.port, keepAlivePolicy: $0.keepAlivePolicy) }
+        #endif
         self.onDiscardedPreviousAccountInvite = onDiscardedPreviousAccountInvite
     }
 
